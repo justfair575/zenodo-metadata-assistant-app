@@ -1,3 +1,17 @@
+"""Acesso ao GitHub: análise de repositórios e inspeção de datasets.
+
+Fluxo principal:
+    1. ``analyze_github_repository`` lê a árvore do repositório num commit
+       fixo, lista os candidatos a dataset e (opcionalmente) descarrega os
+       ficheiros de documentação/metadados.
+    2. ``inspect_dataset_in_repository`` descarrega o dataset escolhido e
+       calcula colunas, tipos inferidos, valores em falta e amostras.
+
+Todos os ficheiros são lidos a partir de um SHA de commit concreto, para que
+os metadados gerados correspondam sempre a uma versão exata do repositório.
+"""
+
+import asyncio
 import base64
 import binascii
 import csv
@@ -16,9 +30,13 @@ from pydantic import BaseModel, Field, field_validator
 
 GITHUB_API = "https://api.github.com"
 
+# --- Limites de leitura de ficheiros de documentação/metadados -------------
 MAX_METADATA_FILES = 80
 MAX_METADATA_FILE_BYTES = 200_000
 MAX_TOTAL_METADATA_BYTES = 4_000_000
+
+# Número de ficheiros de metadados descarregados em simultâneo.
+METADATA_DOWNLOAD_CONCURRENCY = 8
 DOCUMENTATION_EXTENSIONS = {
     ".adoc",
     ".bib",
@@ -78,6 +96,7 @@ DOCUMENTATION_NAME_HINTS = (
     "subjects",
 )
 
+# --- Limites relativos aos datasets -----------------------------------------
 MAX_DATASET_CANDIDATES = 100
 MAX_DATASET_FILE_BYTES = 100_000_000
 
@@ -85,6 +104,10 @@ MAX_DATASET_FILE_BYTES = 100_000_000
 # limite inline da API Contents são lidos do URL raw do commit.
 MAX_INSPECTION_FILE_BYTES = 25_000_000
 GITHUB_CONTENTS_INLINE_LIMIT = 1_000_000
+
+# Limite para gerar o Croissant: o ficheiro é descarregado pela API Contents
+# (resposta inline em Base64) e copiado para uma pasta temporária.
+MAX_CROISSANT_FILE_BYTES = 1_000_000
 
 MAX_SAMPLE_ROWS = 5
 MAX_TYPE_INFERENCE_ROWS = 1000
@@ -124,7 +147,6 @@ METADATA_NAMES = {
     "dataset_description.json",
     "dataset_card.json",
     "metadata.json",
-    "citation.json",
     "datacard.md",
     "dataset_card.md",
 }
@@ -163,38 +185,38 @@ def metadata_candidate_score(
     )
     is_text_document = extension in DOCUMENTATION_EXTENSIONS
     root_text_document = (
-        len(parts) == 1
-        and extension in {".adoc", ".md", ".mdx", ".org", ".rst", ".text", ".txt"}
+            len(parts) == 1
+            and extension in {".adoc", ".md", ".mdx", ".org", ".rst", ".text", ".txt"}
     )
     root_structured_document = (
-        len(parts) == 1
-        and extension in {
-            ".bib", ".cff", ".cfg", ".ini", ".toml", ".xml", ".yaml", ".yml",
-        }
+            len(parts) == 1
+            and extension in {
+                ".bib", ".cff", ".cfg", ".ini", ".toml", ".xml", ".yaml", ".yml",
+            }
     )
     if not (
-        is_readme
-        or is_known_name
-        or has_name_hint
-        or root_structured_document
-        or (
-            is_text_document
-            and (in_documentation_directory or root_text_document)
-        )
+            is_readme
+            or is_known_name
+            or has_name_hint
+            or root_structured_document
+            or (
+                    is_text_document
+                    and (in_documentation_directory or root_text_document)
+            )
     ):
         return None
     if not is_text_document and not (
-        is_known_name or has_name_hint or root_structured_document
+            is_known_name or has_name_hint or root_structured_document
     ):
         return None
     if (
-        extension in {".json", ".jsonld", ".toml", ".xml", ".yaml", ".yml"}
-        and not (
+            extension in {".json", ".jsonld", ".toml", ".xml", ".yaml", ".yml"}
+            and not (
             is_known_name
             or has_name_hint
             or root_structured_document
             or in_structured_metadata_directory
-        )
+    )
     ):
         return None
 
@@ -548,9 +570,262 @@ def get_repository_parts(url: str) -> tuple[str, str]:
     return owner, repo.removesuffix(".git")
 
 
+def raw_github_url(owner: str, repo: str, commit_sha: str, file_path: str) -> str:
+    """URL ``raw.githubusercontent.com`` de um ficheiro num commit exato.
+
+    Os descarregamentos "raw" não consomem o limite de pedidos da API GitHub.
+    """
+
+    return (
+        "https://raw.githubusercontent.com/"
+        f"{quote(owner, safe='')}/"
+        f"{quote(repo, safe='')}/"
+        f"{quote(commit_sha, safe='')}/"
+        f"{quote(file_path, safe='/')}"
+    )
+
+
+# ============================================================
+# ANÁLISE DO REPOSITÓRIO
+# ============================================================
+
+def _extension(path: str) -> str:
+    return os.path.splitext(path)[1].lower()
+
+
+def _rank_metadata_candidates(
+        files: list[dict],
+        dataset_path: str | None,
+        warnings: list[str],
+) -> tuple[list[dict], int]:
+    """Ordena os ficheiros que podem descrever o dataset.
+
+    Devolve os ``MAX_METADATA_FILES`` mais relevantes e o total encontrado.
+    Ficheiros com a mesma pontuação ficam por ordem alfabética (estável).
+    """
+
+    ranked = sorted(
+        (
+            (metadata_candidate_score(item, dataset_path), item)
+            for item in files
+        ),
+        key=lambda candidate: (
+            -(candidate[0] or 0),
+            candidate[1]["path"].lower(),
+        ),
+    )
+
+    relevant = [item for score, item in ranked if score is not None]
+
+    if len(relevant) > MAX_METADATA_FILES:
+        warnings.append(
+            f"Foram encontrados {len(relevant)} ficheiros potencialmente "
+            f"úteis; foram selecionados os {MAX_METADATA_FILES} mais relevantes "
+            "para respeitar o limite de leitura."
+        )
+
+    return relevant[:MAX_METADATA_FILES], len(relevant)
+
+
+def _select_dataset_candidates(
+        files: list[dict],
+        warnings: list[str],
+) -> tuple[int, list[dict]]:
+    """Identifica os ficheiros de dados que o utilizador pode escolher.
+
+    Devolve ``(total de ficheiros de dados encontrados, candidatos finais)``.
+    Só aparecem para seleção os formatos que sabemos inspecionar.
+    """
+
+    all_data_files = [
+        item
+        for item in files
+        if _extension(item["path"]) in DATA_EXTENSIONS
+           and os.path.basename(item["path"]).lower() not in METADATA_NAMES
+    ]
+
+    inspectable = [
+        item for item in all_data_files
+        if _extension(item["path"]) in INSPECTABLE_DATA_EXTENSIONS
+    ]
+
+    unsupported_count = len(all_data_files) - len(inspectable)
+    if unsupported_count:
+        warnings.append(
+            f"{unsupported_count} ficheiro(s) de dados foram encontrados, "
+            "mas não aparecem para seleção porque o conteúdo não é inspecionado "
+            "nesta versão (por exemplo, Parquet, Excel ou formatos multimédia)."
+        )
+
+    candidates = [
+        {
+            "path": item["path"],
+            "size": item.get("size", 0),
+            "extension": _extension(item["path"]),
+            "sha": item.get("sha"),
+            # CSV/TSV são tabulares sem ambiguidade; os restantes são
+            # formatos flexíveis (JSON, TXT) cuja estrutura é só inferida.
+            "confidence": (
+                "high"
+                if _extension(item["path"]) in {".csv", ".tsv"}
+                else "medium"
+            ),
+        }
+        for item in inspectable
+        if item.get("size", 0) <= MAX_DATASET_FILE_BYTES
+    ][:MAX_DATASET_CANDIDATES]
+
+    if len(inspectable) > MAX_DATASET_CANDIDATES:
+        warnings.append(
+            "O número de candidatos ultrapassa o limite "
+            "de apresentação."
+        )
+
+    return len(all_data_files), candidates
+
+
+async def _read_metadata_files(
+        client: httpx.AsyncClient,
+        owner: str,
+        repo: str,
+        commit_sha: str,
+        candidates: list[dict],
+        warnings: list[str],
+) -> list[dict]:
+    """Descarrega e descodifica os ficheiros de documentação.
+
+    Os descarregamentos correm em paralelo (limitados por um semáforo), o que
+    reduz muito o tempo total face a ler até 80 ficheiros em série. Os limites
+    de tamanho/total são depois aplicados pela ordem de relevância, pelo que o
+    resultado é o mesmo da leitura sequencial.
+    """
+
+    semaphore = asyncio.Semaphore(METADATA_DOWNLOAD_CONCURRENCY)
+
+    async def download(item: dict) -> bytes:
+        async with semaphore:
+            return await github_raw_get(
+                client,
+                raw_github_url(owner, repo, commit_sha, item["path"]),
+                MAX_METADATA_FILE_BYTES,
+            )
+
+    # Só vale a pena descarregar ficheiros que respeitam o limite individual.
+    to_download = [
+        item for item in candidates
+        if item.get("size", 0) <= MAX_METADATA_FILE_BYTES
+    ]
+    outcomes = await asyncio.gather(
+        *(download(item) for item in to_download),
+        return_exceptions=True,
+    )
+    downloads = {
+        item["path"]: outcome
+        for item, outcome in zip(to_download, outcomes)
+    }
+
+    metadata_files: list[dict] = []
+    total_bytes = 0
+    total_limit_message = "Limite total de leitura de metadados atingido."
+
+    for item in candidates:
+        path = item["path"]
+        size = item.get("size", 0)
+
+        if size > MAX_METADATA_FILE_BYTES:
+            metadata_files.append({
+                "path": path, "size": size, "status": "skipped_too_large",
+            })
+            continue
+
+        if total_bytes + size > MAX_TOTAL_METADATA_BYTES:
+            if total_limit_message not in warnings:
+                warnings.append(total_limit_message)
+            metadata_files.append({
+                "path": path, "size": size, "status": "skipped_total_limit",
+            })
+            continue
+
+        outcome = downloads[path]
+
+        if isinstance(outcome, BaseException):
+            # O GitHub pode reportar um tamanho diferente do real (413 aqui);
+            # qualquer outro erro interrompe a análise, como antes.
+            if isinstance(outcome, HTTPException) and outcome.status_code == 413:
+                metadata_files.append({
+                    "path": path, "size": size, "status": "skipped_too_large",
+                })
+                continue
+            raise outcome
+
+        raw = outcome
+
+        try:
+            text_content, encoding = decode_metadata_text(raw)
+        except UnicodeDecodeError:
+            metadata_files.append({
+                "path": path, "size": size, "status": "decode_error",
+            })
+            continue
+
+        # Confirma o limite global com o tamanho real descarregado.
+        if total_bytes + len(raw) > MAX_TOTAL_METADATA_BYTES:
+            if total_limit_message not in warnings:
+                warnings.append(total_limit_message)
+            metadata_files.append({
+                "path": path, "size": len(raw), "status": "skipped_total_limit",
+            })
+            continue
+
+        total_bytes += len(raw)
+
+        metadata_files.append({
+            "path": path,
+            "size": len(raw),
+            "sha": item.get("sha"),
+            "encoding": encoding,
+            "status": "read",
+            "content": text_content,
+        })
+
+    return metadata_files
+
+
+def _summarize_metadata_problems(
+        metadata_files: list[dict],
+        warnings: list[str],
+) -> None:
+    """Acrescenta avisos sobre ficheiros ignorados ou ilegíveis."""
+
+    oversized = sum(item["status"] == "skipped_too_large" for item in metadata_files)
+    if oversized:
+        warnings.append(
+            f"{oversized} ficheiro(s) de metadados excedem "
+            f"o limite de {MAX_METADATA_FILE_BYTES // 1000} KB por ficheiro."
+        )
+
+    unreadable = sum(
+        item["status"] in {"unsupported_encoding", "decode_error"}
+        for item in metadata_files
+    )
+    if unreadable:
+        warnings.append(
+            f"{unreadable} ficheiro(s) não puderam ser "
+            "descodificados como texto."
+        )
+
+
 async def analyze_github_repository(
         request: AnalyzeRequest,
+        *,
+        read_metadata_files: bool = True,
 ) -> dict:
+    """Analisa um repositório público do GitHub num commit fixo.
+
+    ``read_metadata_files=False`` evita descarregar README/CITATION/etc.
+    Os endpoints que só precisam do commit e da lista de datasets
+    (inspeção e geração do Croissant) usam-no para poupar até 80 pedidos.
+    """
 
     owner, repo = get_repository_parts(request.url)
 
@@ -573,9 +848,7 @@ async def analyze_github_repository(
                 "Só são suportados repositórios públicos.",
             )
 
-        selected_ref = (
-                request.ref or repository.get("default_branch")
-        )
+        selected_ref = request.ref or repository.get("default_branch")
 
         if not selected_ref:
             raise HTTPException(
@@ -583,6 +856,7 @@ async def analyze_github_repository(
                 "Não foi encontrada uma branch predefinida.",
             )
 
+        # Resolver a referência (branch/tag/commit) para um SHA imutável.
         commit = await github_get(
             client,
             f"/repos/{owner_path}/{repo_path}/commits/"
@@ -590,12 +864,7 @@ async def analyze_github_repository(
         )
 
         commit_sha = commit.get("sha")
-
-        tree_sha = (
-            commit.get("commit", {})
-            .get("tree", {})
-            .get("sha")
-        )
+        tree_sha = commit.get("commit", {}).get("tree", {}).get("sha")
 
         if not commit_sha or not tree_sha:
             raise HTTPException(
@@ -616,207 +885,59 @@ async def analyze_github_repository(
             if item.get("type") == "blob"
         ]
 
-        warnings = []
+        warnings: list[str] = []
 
         if tree_response.get("truncated"):
-            warnings.append(
-                "A árvore foi truncada pelo GitHub."
-            )
+            warnings.append("A árvore foi truncada pelo GitHub.")
 
-        dataset_path = getattr(request, "dataset_path", None)
-        ranked_metadata_candidates = sorted(
-            (
-                (metadata_candidate_score(item, dataset_path), item)
-                for item in files
-            ),
-            key=lambda candidate: (
-                -(candidate[0] or 0),
-                candidate[1]["path"].lower(),
-            ),
-        )
-        metadata_candidate_count = sum(
-            score is not None
-            for score, _ in ranked_metadata_candidates
-        )
-        metadata_candidates = [
-            item
-            for score, item in ranked_metadata_candidates
-            if score is not None
-        ][:MAX_METADATA_FILES]
-        if metadata_candidate_count > MAX_METADATA_FILES:
-            warnings.append(
-                f"Foram encontrados {metadata_candidate_count} ficheiros potencialmente "
-                f"úteis; foram selecionados os {MAX_METADATA_FILES} mais relevantes "
-                "para respeitar o limite de leitura."
-            )
+        # 1. Ficheiros de documentação (README, CITATION, ...).
+        metadata_files: list[dict] = []
+        metadata_candidate_count = 0
 
-        all_dataset_candidates = [
-            item
-            for item in files
-            if os.path.splitext(item["path"])[1].lower()
-               in DATA_EXTENSIONS
-            and os.path.basename(item["path"]).lower() not in METADATA_NAMES
-        ]
-
-        supported_dataset_candidates = [
-            item for item in all_dataset_candidates
-            if os.path.splitext(item["path"])[1].lower()
-            in INSPECTABLE_DATA_EXTENSIONS
-        ]
-        unsupported_candidate_count = (
-            len(all_dataset_candidates) - len(supported_dataset_candidates)
-        )
-        if unsupported_candidate_count:
-            warnings.append(
-                f"{unsupported_candidate_count} ficheiro(s) de dados foram encontrados, "
-                "mas não aparecem para seleção porque o conteúdo não é inspecionado "
-                "nesta versão (por exemplo, Parquet, Excel ou formatos multimédia)."
-            )
-
-        dataset_candidates = [
-            {
-                "path": item["path"],
-                "size": item.get("size", 0),
-                "extension": os.path.splitext(
-                    item["path"]
-                )[1].lower(),
-                "sha": item.get("sha"),
-                "confidence": (
-                    "high"
-                    if os.path.splitext(item["path"])[1].lower()
-                       in {".csv", ".tsv", ".parquet", ".feather"}
-                    else "medium"
-                ),
-            }
-            for item in supported_dataset_candidates
-            if item.get("size", 0) <= MAX_DATASET_FILE_BYTES
-        ][:MAX_DATASET_CANDIDATES]
-
-        if len(supported_dataset_candidates) > MAX_DATASET_CANDIDATES:
-            warnings.append(
-                "O número de candidatos ultrapassa o limite "
-                "de apresentação."
-            )
-
-        metadata_files = []
-        total_bytes = 0
-
-        for item in metadata_candidates:
-
-            path = item["path"]
-            size = item.get("size", 0)
-
-            if size > MAX_METADATA_FILE_BYTES:
-                metadata_files.append({
-                    "path": path,
-                    "size": size,
-                    "status": "skipped_too_large",
-                })
-                continue
-
-            if total_bytes + size > MAX_TOTAL_METADATA_BYTES:
-                if "Limite total de leitura de metadados atingido." not in warnings:
-                    warnings.append(
-                        "Limite total de leitura de metadados atingido."
-                    )
-                metadata_files.append({
-                    "path": path,
-                    "size": size,
-                    "status": "skipped_total_limit",
-                })
-                continue
-
-            raw_url = (
-                "https://raw.githubusercontent.com/"
-                f"{owner_path}/{repo_path}/"
-                f"{quote(commit_sha, safe='')}/"
-                f"{quote(path, safe='/')}"
-            )
-            try:
-                raw = await github_raw_get(
-                    client,
-                    raw_url,
-                    MAX_METADATA_FILE_BYTES,
+        if read_metadata_files:
+            metadata_candidates, metadata_candidate_count = (
+                _rank_metadata_candidates(
+                    files,
+                    getattr(request, "dataset_path", None),
+                    warnings,
                 )
-            except HTTPException as exc:
-                if exc.status_code == 413:
-                    metadata_files.append({
-                        "path": path,
-                        "size": size,
-                        "status": "skipped_too_large",
-                    })
-                    continue
-                raise
-
-            try:
-                text_content, encoding = decode_metadata_text(raw)
-            except UnicodeDecodeError:
-                metadata_files.append({
-                    "path": path,
-                    "size": size,
-                    "status": "decode_error",
-                })
-                continue
-
-            if total_bytes + len(raw) > MAX_TOTAL_METADATA_BYTES:
-                if "Limite total de leitura de metadados atingido." not in warnings:
-                    warnings.append("Limite total de leitura de metadados atingido.")
-                metadata_files.append({
-                    "path": path,
-                    "size": len(raw),
-                    "status": "skipped_total_limit",
-                })
-                continue
-
-            total_bytes += len(raw)
-
-            metadata_files.append({
-                "path": path,
-                "size": len(raw),
-                "sha": item.get("sha"),
-                "encoding": encoding,
-                "status": "read",
-                "content": text_content,
-            })
-
-        oversized_metadata_count = sum(
-            item["status"] == "skipped_too_large"
-            for item in metadata_files
-        )
-        if oversized_metadata_count:
-            warnings.append(
-                f"{oversized_metadata_count} ficheiro(s) de metadados excedem "
-                f"o limite de {MAX_METADATA_FILE_BYTES // 1000} KB por ficheiro."
             )
 
-        unreadable_metadata_count = sum(
-            item["status"] in {"unsupported_encoding", "decode_error"}
-            for item in metadata_files
+        # 2. Ficheiros de dados que o utilizador pode escolher.
+        data_files_found, dataset_candidates = _select_dataset_candidates(
+            files,
+            warnings,
         )
-        if unreadable_metadata_count:
-            warnings.append(
-                f"{unreadable_metadata_count} ficheiro(s) não puderam ser "
-                "descodificados como texto."
+
+        # 3. Ler a documentação (depois dos avisos de datasets, para manter
+        #    a ordem de avisos apresentada ao utilizador).
+        readme = None
+
+        if read_metadata_files:
+            metadata_files = await _read_metadata_files(
+                client,
+                owner,
+                repo,
+                commit_sha,
+                metadata_candidates,
+                warnings,
+            )
+            _summarize_metadata_problems(metadata_files, warnings)
+
+            readme = next(
+                (
+                    item["content"]
+                    for item in metadata_files
+                    if item["status"] == "read"
+                       and item["path"].split("/")[-1].lower() in {
+                           "readme", "readme.md", "readme.rst", "readme.txt",
+                       }
+                ),
+                None,
             )
 
-        readme = next(
-            (
-                item["content"]
-                for item in metadata_files
-                if item["path"].split("/")[-1].lower()
-                   in {
-                       "readme",
-                       "readme.md",
-                       "readme.rst",
-                       "readme.txt",
-                   }
-                   and item["status"] == "read"
-            ),
-            None,
-        )
-
-        if not readme:
-            warnings.append("README não encontrado.")
+            if not readme:
+                warnings.append("README não encontrado.")
 
         license_info = repository.get("license")
 
@@ -841,12 +962,8 @@ async def analyze_github_repository(
                     item["status"] == "read"
                     for item in metadata_files
                 ),
-                "dataset_candidates_found": len(
-                    all_dataset_candidates
-                ),
-                "dataset_candidates_returned": len(
-                    dataset_candidates
-                ),
+                "dataset_candidates_found": data_files_found,
+                "dataset_candidates_returned": len(dataset_candidates),
             },
             "metadata_files": metadata_files,
             "dataset_candidates": dataset_candidates,
@@ -854,7 +971,12 @@ async def analyze_github_repository(
         }
 
 
+# ============================================================
+# INFERÊNCIA DE TIPOS
+# ============================================================
+
 def is_missing(value: str | None) -> bool:
+    """Indica se o texto representa um valor em falta (vazio, NA, null, ...)."""
 
     if value is None:
         return True
@@ -863,6 +985,11 @@ def is_missing(value: str | None) -> bool:
 
 
 def infer_column_type(values: list[str]) -> str:
+    """Infere o tipo de uma coluna a partir de uma amostra de valores.
+
+    A ordem importa: boolean > integer > number > string. Basta um valor
+    incompatível para descer para o tipo seguinte.
+    """
 
     values = [
         value.strip()
@@ -873,10 +1000,7 @@ def infer_column_type(values: list[str]) -> str:
     if not values:
         return "unknown"
 
-    if all(
-            value.lower() in {"true", "false"}
-            for value in values
-    ):
+    if all(value.lower() in {"true", "false"} for value in values):
         return "boolean"
 
     try:
@@ -900,180 +1024,133 @@ def infer_column_type(values: list[str]) -> str:
     return "string"
 
 
-async def inspect_dataset_in_repository(
-        repository_data: dict,
-        request: InspectDatasetRequest,
-) -> dict:
+# ============================================================
+# DESCARREGAR E INSPECIONAR O DATASET
+# ============================================================
 
-    candidates = {
-        item["path"]: item
-        for item in repository_data["dataset_candidates"]
-    }
+async def download_dataset_bytes(
+        client: httpx.AsyncClient,
+        owner: str,
+        repo: str,
+        commit_sha: str,
+        file_path: str,
+        size: int,
+        max_bytes: int = MAX_INSPECTION_FILE_BYTES,
+) -> bytes:
+    """Descarrega um ficheiro do repositório no commit indicado.
 
-    dataset = candidates.get(request.dataset_path)
-
-    if not dataset:
-        raise HTTPException(
-            404,
-            "O ficheiro selecionado não foi encontrado "
-            "na lista de datasets do repositório.",
-        )
-
-    extension = dataset["extension"]
-
-    if extension not in INSPECTABLE_DATA_EXTENSIONS:
-        raise HTTPException(
-            422,
-            "Formato ainda sem inspeção. São suportados CSV, TSV, JSON, JSONL e TXT.",
-        )
-
-    if dataset["size"] > MAX_INSPECTION_FILE_BYTES:
-        raise HTTPException(
-            413,
-            "O ficheiro ultrapassa o limite de 25 MB "
-            "para inspeção nesta versão.",
-        )
-
-    owner, repo = get_repository_parts(request.url)
+    Ficheiros até 1 MB vêm inline (Base64) pela API Contents; os maiores são
+    lidos em streaming a partir do URL raw, com ``max_bytes`` como teto.
+    """
 
     owner_path = quote(owner, safe="")
     repo_path = quote(repo, safe="")
 
-    commit_sha = repository_data["repository"]["commit_sha"]
+    if size > GITHUB_CONTENTS_INLINE_LIMIT:
+        raw_url = raw_github_url(owner, repo, commit_sha, file_path)
+        raw = bytearray()
 
-    async with httpx.AsyncClient(
-            timeout=httpx.Timeout(60, connect=5),
-            follow_redirects=False,
-    ) as client:
+        try:
+            async with client.stream("GET", raw_url) as response:
+                if response.status_code == 404:
+                    raise HTTPException(
+                        404,
+                        "O ficheiro não foi encontrado no commit selecionado.",
+                    )
+                if not response.is_success:
+                    raise HTTPException(
+                        502,
+                        f"Erro ao descarregar o ficheiro: HTTP {response.status_code}.",
+                    )
 
-        if dataset["size"] > GITHUB_CONTENTS_INLINE_LIMIT:
-            raw_url = (
-                "https://raw.githubusercontent.com/"
-                f"{owner_path}/{repo_path}/"
-                f"{quote(commit_sha, safe='')}/"
-                f"{quote(request.dataset_path, safe='/')}"
-            )
-
-            try:
-                async with client.stream("GET", raw_url) as response:
-                    if response.status_code == 404:
+                async for chunk in response.aiter_bytes():
+                    if len(raw) + len(chunk) > max_bytes:
                         raise HTTPException(
-                            404,
-                            "O ficheiro não foi encontrado no commit selecionado.",
+                            413,
+                            "O ficheiro ultrapassa o limite de "
+                            f"{max_bytes // 1_000_000} MB para inspeção nesta versão.",
                         )
-                    if not response.is_success:
-                        raise HTTPException(
-                            502,
-                            f"Erro ao descarregar o ficheiro: HTTP {response.status_code}.",
-                        )
+                    raw.extend(chunk)
 
-                    raw = bytearray()
-                    async for chunk in response.aiter_bytes():
-                        if len(raw) + len(chunk) > MAX_INSPECTION_FILE_BYTES:
-                            raise HTTPException(
-                                413,
-                                "O ficheiro ultrapassa o limite de "
-                                "25 MB para inspeção nesta versão.",
-                            )
-                        raw.extend(chunk)
+        except httpx.TimeoutException as exc:
+            raise HTTPException(
+                504,
+                "O GitHub demorou demasiado tempo a devolver o ficheiro.",
+            ) from exc
+        except httpx.RequestError as exc:
+            raise HTTPException(
+                502,
+                "Não foi possível descarregar o ficheiro do GitHub.",
+            ) from exc
 
-            except httpx.RequestError as exc:
-                raise HTTPException(
-                    502,
-                    "Não foi possível descarregar o ficheiro do GitHub.",
-                ) from exc
-        else:
-            content = await github_get(
-                client,
-                f"/repos/{owner_path}/{repo_path}/contents/"
-                f"{quote(request.dataset_path, safe='/')}",
-                params={"ref": commit_sha},
-            )
+        return bytes(raw)
 
-            if content.get("encoding") != "base64":
-                raise HTTPException(
-                    422,
-                    "O GitHub não disponibilizou o ficheiro "
-                    "num formato de texto suportado.",
-                )
+    content = await github_get(
+        client,
+        f"/repos/{owner_path}/{repo_path}/contents/"
+        f"{quote(file_path, safe='/')}",
+        params={"ref": commit_sha},
+    )
 
-            try:
-                encoded = "".join(
-                    content.get("content", "").split()
-                )
-
-                raw = base64.b64decode(
-                    encoded,
-                    validate=True,
-                )
-
-            except (
-                    ValueError,
-                    binascii.Error,
-            ) as exc:
-                raise HTTPException(
-                    422,
-                    "Não foi possível descodificar o ficheiro.",
-                ) from exc
-
-    if len(raw) > MAX_INSPECTION_FILE_BYTES:
+    if content.get("encoding") != "base64":
         raise HTTPException(
-            413,
-            "O ficheiro ultrapassa o limite de 25 MB para inspeção.",
+            422,
+            "O GitHub não disponibilizou o ficheiro "
+            "num formato de texto suportado.",
         )
 
     try:
-        text_content = raw.decode("utf-8-sig")
-        encoding = "utf-8"
+        encoded = "".join(content.get("content", "").split())
+        return base64.b64decode(encoded, validate=True)
 
+    except (ValueError, binascii.Error) as exc:
+        raise HTTPException(
+            422,
+            "Não foi possível descodificar o ficheiro.",
+        ) from exc
+
+
+def _decode_dataset_text(raw: bytes) -> tuple[str, str]:
+    """Descodifica o dataset como UTF-8 (com BOM opcional) ou Latin-1.
+
+    Latin-1 aceita qualquer byte, por isso funciona como último recurso.
+    """
+
+    try:
+        return raw.decode("utf-8-sig"), "utf-8"
     except UnicodeDecodeError:
-        try:
-            text_content = raw.decode("latin-1")
-            encoding = "latin-1"
-        except UnicodeDecodeError as exc:
-            raise HTTPException(
-                422,
-                "Não foi possível descodificar o ficheiro.",
-            ) from exc
+        return raw.decode("latin-1"), "latin-1"
 
-    if extension in {".json", ".jsonl", ".ndjson"}:
-        dataset_details = _inspect_json_records(text_content, extension)
-        return {
-            "repository": repository_data["repository"],
-            "dataset": {
-                "path": request.dataset_path,
-                "size": len(raw),
-                "format": extension,
-                "encoding": encoding,
-                "delimiter": "",
-                **dataset_details,
-            },
-        }
 
-    if extension == ".txt":
-        records = [line.strip() for line in text_content.splitlines() if line.strip()]
-        return {
-            "repository": repository_data["repository"],
-            "dataset": {
-                "path": request.dataset_path,
-                "size": len(raw),
-                "format": extension,
-                "encoding": encoding,
-                "delimiter": "",
-                "number_of_records": len(records),
-                "number_of_columns": 1,
-                "columns": [{
-                    "name": "text",
-                    "inferred_type": "string",
-                    "missing_values": 0,
-                }],
-                "sample_rows": [{"text": row} for row in records[:MAX_SAMPLE_ROWS]],
-            },
-        }
+def _inspect_text_lines(text_content: str) -> dict:
+    """Trata um ficheiro .txt como uma coluna única ("text") de linhas."""
+
+    records = [
+        line.strip()
+        for line in text_content.splitlines()
+        if line.strip()
+    ]
+
+    return {
+        "delimiter": "",
+        "number_of_records": len(records),
+        "number_of_columns": 1,
+        "columns": [{
+            "name": "text",
+            "inferred_type": "string",
+            "missing_values": 0,
+        }],
+        "sample_rows": [{"text": row} for row in records[:MAX_SAMPLE_ROWS]],
+    }
+
+
+def _inspect_delimited_text(text_content: str, extension: str) -> dict:
+    """Inspeciona CSV/TSV: delimitador, colunas, tipos e valores em falta."""
 
     delimiter = "\t" if extension == ".tsv" else ","
 
     try:
+        # O Sniffer deteta ';' ou '|' em ficheiros .csv "à europeia".
         try:
             dialect = csv.Sniffer().sniff(
                 text_content[:10000],
@@ -1116,23 +1193,16 @@ async def inspect_dataset_in_repository(
         row_count = 0
         sample_rows = []
 
-        column_values = {
-            column: []
-            for column in columns
-        }
-
-        missing_counts = {
-            column: 0
-            for column in columns
-        }
+        # Guardamos apenas MAX_TYPE_INFERENCE_ROWS valores por coluna
+        # para limitar a memória em ficheiros grandes.
+        column_values: dict[str, list[str]] = {column: [] for column in columns}
+        missing_counts: dict[str, int] = {column: 0 for column in columns}
 
         for row in reader:
-
             row_count += 1
             clean_row = {}
 
             for column in columns:
-
                 value = row.get(column)
 
                 if value is None:
@@ -1144,10 +1214,7 @@ async def inspect_dataset_in_repository(
                 if is_missing(value):
                     missing_counts[column] += 1
 
-                elif (
-                        len(column_values[column])
-                        < MAX_TYPE_INFERENCE_ROWS
-                ):
+                elif len(column_values[column]) < MAX_TYPE_INFERENCE_ROWS:
                     column_values[column].append(value)
 
             if len(sample_rows) < MAX_SAMPLE_ROWS:
@@ -1159,16 +1226,121 @@ async def inspect_dataset_in_repository(
             "Erro ao interpretar o conteúdo CSV.",
         ) from exc
 
-    column_info = [
-        {
-            "name": column,
-            "inferred_type": infer_column_type(
-                column_values[column]
-            ),
-            "missing_values": missing_counts[column],
-        }
-        for column in columns
-    ]
+    return {
+        "delimiter": delimiter,
+        "number_of_records": row_count,
+        "number_of_columns": len(columns),
+        "columns": [
+            {
+                "name": column,
+                "inferred_type": infer_column_type(column_values[column]),
+                "missing_values": missing_counts[column],
+            }
+            for column in columns
+        ],
+        "sample_rows": sample_rows,
+    }
+
+
+def _inspect_text_content(text_content: str, extension: str) -> dict:
+    """Escolhe o inspetor adequado ao formato (função síncrona e pesada)."""
+
+    if extension in {".json", ".jsonl", ".ndjson"}:
+        return {"delimiter": "", **_inspect_json_records(text_content, extension)}
+
+    if extension == ".txt":
+        return _inspect_text_lines(text_content)
+
+    return _inspect_delimited_text(text_content, extension)
+
+
+def get_dataset_candidate(
+        repository_data: dict,
+        request: InspectDatasetRequest,
+) -> dict:
+    """Valida que o ficheiro escolhido é um candidato inspecionável.
+
+    Lança 404/422/413 se o ficheiro não existir na lista, tiver um formato
+    sem suporte ou exceder o limite de inspeção.
+    """
+
+    candidates = {
+        item["path"]: item
+        for item in repository_data["dataset_candidates"]
+    }
+
+    dataset = candidates.get(request.dataset_path)
+
+    if not dataset:
+        raise HTTPException(
+            404,
+            "O ficheiro selecionado não foi encontrado "
+            "na lista de datasets do repositório.",
+        )
+
+    if dataset["extension"] not in INSPECTABLE_DATA_EXTENSIONS:
+        raise HTTPException(
+            422,
+            "Formato ainda sem inspeção. São suportados CSV, TSV, JSON, JSONL e TXT.",
+        )
+
+    if dataset["size"] > MAX_INSPECTION_FILE_BYTES:
+        raise HTTPException(
+            413,
+            "O ficheiro ultrapassa o limite de 25 MB "
+            "para inspeção nesta versão.",
+        )
+
+    return dataset
+
+
+async def inspect_dataset_in_repository(
+        repository_data: dict,
+        request: InspectDatasetRequest,
+        *,
+        raw: bytes | None = None,
+) -> dict:
+    """Descarrega e inspeciona o dataset escolhido pelo utilizador.
+
+    Se o chamador já tiver o conteúdo do ficheiro, pode passá-lo em ``raw``
+    para evitar um segundo descarregamento.
+    """
+
+    dataset = get_dataset_candidate(repository_data, request)
+    extension = dataset["extension"]
+
+    if raw is None:
+        owner, repo = get_repository_parts(request.url)
+        commit_sha = repository_data["repository"]["commit_sha"]
+
+        async with httpx.AsyncClient(
+                timeout=httpx.Timeout(60, connect=5),
+                follow_redirects=False,
+        ) as client:
+            raw = await download_dataset_bytes(
+                client,
+                owner,
+                repo,
+                commit_sha,
+                request.dataset_path,
+                dataset["size"],
+            )
+
+    if len(raw) > MAX_INSPECTION_FILE_BYTES:
+        raise HTTPException(
+            413,
+            "O ficheiro ultrapassa o limite de 25 MB para inspeção.",
+        )
+
+    text_content, encoding = _decode_dataset_text(raw)
+
+    # A análise de ficheiros até 25 MB é trabalho de CPU: corre numa thread
+    # para não bloquear o event loop do FastAPI durante o processamento.
+    details = await asyncio.to_thread(
+        _inspect_text_content,
+        text_content,
+        extension,
+    )
 
     return {
         "repository": repository_data["repository"],
@@ -1177,27 +1349,6 @@ async def inspect_dataset_in_repository(
             "size": len(raw),
             "format": extension,
             "encoding": encoding,
-            "delimiter": delimiter,
-            "number_of_records": row_count,
-            "number_of_columns": len(columns),
-            "columns": column_info,
-            "sample_rows": sample_rows,
+            **details,
         },
     }
-
-
-async def inspect_github_dataset(
-        request: InspectDatasetRequest,
-) -> dict:
-
-    repository_data = await analyze_github_repository(
-        AnalyzeRequest(
-            url=request.url,
-            ref=request.ref,
-        )
-    )
-
-    return await inspect_dataset_in_repository(
-        repository_data,
-        request,
-    )

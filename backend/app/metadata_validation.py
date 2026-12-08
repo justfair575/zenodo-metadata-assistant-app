@@ -1,3 +1,5 @@
+"""Regras de validação dos campos de metadados (usadas na revisão e na geração)."""
+
 import re
 from datetime import date, datetime
 from typing import Any
@@ -96,6 +98,8 @@ KNOWN_LANGUAGES = {
 
 
 def is_empty(value: Any) -> bool:
+    """None, texto em branco, lista ou dicionário vazios; 0 e False não são vazios."""
+
     if value is None:
         return True
 
@@ -368,6 +372,7 @@ def validate_metadata_field(
         field_name: str,
         value: Any,
 ) -> list[str]:
+    """Valida um campo pelo nome. Devolve a lista de erros (vazia = válido)."""
 
     if field_name == "title":
         return validate_text(value, "Título", 3, 200)

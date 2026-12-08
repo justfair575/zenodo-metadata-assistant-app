@@ -1,3 +1,13 @@
+"""Extração de metadados: combina o LLM com regras determinísticas.
+
+Ordem de precedência das sugestões (da mais para a menos fiável):
+    1. Metadados estruturados explícitos (CITATION.cff, datacite.xml, ...).
+    2. Regras determinísticas (título do README, licença, inspeção do ficheiro).
+    3. Sugestão do LLM (Ollama) para o que ficou por preencher.
+
+Todas as sugestões ficam com ``status="suggested"``: só o utilizador confirma.
+"""
+
 from pathlib import Path
 from typing import Any
 import configparser
@@ -12,7 +22,7 @@ import yaml
 
 from app.ollama_service import extract_with_ollama
 from app.metadata_schema import ExtractedMetadata, MetadataField, REQUIRED_FIELDS
-from app.metadata_validation import KNOWN_SPDX_LICENSES, validate_license
+from app.metadata_validation import KNOWN_SPDX_LICENSES, is_empty, validate_license
 
 
 FIELD_NAMES = [
@@ -47,16 +57,14 @@ LANGUAGE_NAME_TOKENS = {
 }
 
 def has_value(value: Any) -> bool:
-    if value is None:
-        return False
-    if isinstance(value, str):
-        return bool(value.strip())
-    if isinstance(value, (list, dict)):
-        return bool(value)
-    return True
+    """Inverso de ``is_empty`` (0 e False contam como valores reais)."""
+
+    return not is_empty(value)
 
 
 def normalize_field(field: Any) -> MetadataField:
+    """Converte a saída do LLM num ``MetadataField`` sempre "suggested"."""
+
     if isinstance(field, MetadataField):
         result = field
     elif isinstance(field, dict):
@@ -75,6 +83,8 @@ def normalize_field(field: Any) -> MetadataField:
 
 
 def field_has_value(field: MetadataField) -> bool:
+    """O campo tem sugestão? (o valor confirmado só existe após revisão)."""
+
     return has_value(field.suggested_value)
 
 
@@ -86,6 +96,12 @@ def set_deterministic_suggestion(
         confidence: float,
         force: bool = False,
 ) -> None:
+    """Define uma sugestão determinística.
+
+    Só substitui uma sugestão existente (por exemplo, a do LLM) se
+    ``force=True``; o campo fica sempre por confirmar (``value=None``).
+    """
+
     if has_value(field.suggested_value) and not force:
         return
     field.suggested_value = value
@@ -97,15 +113,19 @@ def set_deterministic_suggestion(
 
 
 def documentation_sources(repository_data: dict) -> list[dict[str, str]]:
+    """Ficheiros de documentação lidos com sucesso (com conteúdo de texto)."""
+
     return [
         item
         for item in repository_data.get("metadata_files", [])
         if item.get("status") == "read"
-        and isinstance(item.get("content"), str)
+           and isinstance(item.get("content"), str)
     ]
 
 
 def _metadata_text(value: Any) -> str | None:
+    """Extrai um texto simples de um valor aninhado (str, lista ou dict)."""
+
     if isinstance(value, date):
         return value.isoformat()
     if isinstance(value, str) and value.strip():
@@ -146,6 +166,8 @@ def _normalized_key(value: Any) -> str:
 
 
 def _find_metadata_value(document: Any, aliases: set[str]) -> Any:
+    """Procura, em profundidade, a primeira chave que corresponde a um alias."""
+
     if isinstance(document, dict):
         for key, value in document.items():
             if _normalized_key(key) in aliases and has_value(value):
@@ -163,6 +185,8 @@ def _find_metadata_value(document: Any, aliases: set[str]) -> Any:
 
 
 def _parse_metadata_document(path: str, content: str) -> Any:
+    """Interpreta o ficheiro conforme a extensão (pode lançar erros de parsing)."""
+
     suffix = Path(path).suffix.lower()
     if suffix in {".yaml", ".yml", ".cff"}:
         return yaml.safe_load(content)
@@ -222,13 +246,15 @@ def _xml_element_value(element: ET.Element) -> Any:
 
 
 def _find_dataset_node(document: Any) -> dict[str, Any] | None:
+    """Encontra o primeiro nó com ``@type``/``type`` Dataset (schema.org)."""
+
     if isinstance(document, dict):
         types = document.get("@type") or document.get("type")
         if isinstance(types, str):
             types = [types]
         if isinstance(types, list) and any(
-            "dataset" in str(item).lower()
-            for item in types
+                "dataset" in str(item).lower()
+                for item in types
         ):
             return document
         for value in document.values():
@@ -243,225 +269,255 @@ def _find_dataset_node(document: Any) -> dict[str, Any] | None:
     return None
 
 
-def extract_structured_document_metadata(
-        repository_data: dict,
-        *,
-        all_matches: bool = False,
-) -> dict[str, tuple[Any, str, str]] | list[dict[str, Any]]:
-    extracted: dict[str, tuple[Any, str, str]] = {}
-    evidence_records: list[dict[str, Any]] = []
+# Extensões de ficheiros de metadados que sabemos interpretar.
+STRUCTURED_EXTENSIONS = {
+    ".json", ".jsonld", ".yaml", ".yml", ".toml", ".cff",
+    ".xml", ".bib", ".ini", ".cfg",
+}
 
-    field_keys = {
-        "title": {"title", "titles", "datasetname", "datatitle"},
-        "description": {"description", "descriptions", "abstract", "datasetdescription", "summary"},
-        "keywords": {"keywords", "keyword", "subject", "subjects"},
-        "dataset_type": {"datasettype", "typeofdataset"},
-        "machine_learning_task": {
-            "machinelearningtask",
-            "mltask",
-            "predictiontask",
-        },
-        "data_modality": {"datamodality", "modality"},
-        "number_of_records": {
-            "numberofrecords",
-            "recordcount",
-            "rowcount",
-            "numrecords",
-            "numexamples",
-        },
-        "date_published": {
-            "datepublished",
-            "dateissued",
-            "datereleased",
-            "publicationdate",
-            "publicationyear",
-            "year",
-            "date",
-            "created",
-            "released",
-        },
-        "language": {"inlanguage", "language", "languages"},
-        "creators": {
-            "creator",
-            "creators",
-            "author",
-            "authors",
-            "creatorname",
-            "authorname",
-            "contributor",
-            "contributors",
-            "maintainer",
-            "maintainers",
-        },
-        "license": {
-            "license",
-            "licenses",
-            "licenseurl",
-            "licenseid",
-            "spdxid",
-            "licensename",
-            "rights",
-            "rightslist",
-        },
-    }
+# Para cada campo, as chaves (normalizadas) que o identificam em
+# CITATION.cff, DataCite, schema.org, datapackage.json, etc.
+FIELD_ALIASES: dict[str, set[str]] = {
+    "title": {"title", "titles", "datasetname", "datatitle"},
+    "description": {"description", "descriptions", "abstract", "datasetdescription", "summary"},
+    "keywords": {"keywords", "keyword", "subject", "subjects"},
+    "dataset_type": {"datasettype", "typeofdataset"},
+    "machine_learning_task": {"machinelearningtask", "mltask", "predictiontask"},
+    "data_modality": {"datamodality", "modality"},
+    "number_of_records": {
+        "numberofrecords", "recordcount", "rowcount", "numrecords", "numexamples",
+    },
+    "date_published": {
+        "datepublished", "dateissued", "datereleased", "publicationdate",
+        "publicationyear", "year", "date", "created", "released",
+    },
+    "language": {"inlanguage", "language", "languages"},
+    "creators": {
+        "creator", "creators", "author", "authors", "creatorname", "authorname",
+        "contributor", "contributors", "maintainer", "maintainers",
+    },
+    "license": {
+        "license", "licenses", "licenseurl", "licenseid", "spdxid",
+        "licensename", "rights", "rightslist",
+    },
+}
+
+# Campos cujo valor final é um simples texto.
+TEXT_FIELDS = {
+    "title", "description", "date_published", "license",
+    "dataset_type", "data_modality",
+}
+
+
+def _normalize_number_of_records(value: Any) -> int | None:
+    text_value = _metadata_text(value)
+    if not text_value:
+        return value  # comportamento original: sem texto, mantém o valor
+    try:
+        return int(text_value.replace(",", "").replace("_", ""))
+    except ValueError:
+        return None
+
+
+def _normalize_keywords(value: Any) -> list[str] | None:
+    if isinstance(value, str):
+        return [item.strip() for item in re.split(r"[,;]", value) if item.strip()]
+    if isinstance(value, list):
+        return [
+            item.strip()
+            for item in value
+            if isinstance(item, str) and item.strip()
+        ]
+    return None
+
+
+def _normalize_language(value: Any) -> list[str] | None:
+    if isinstance(value, str):
+        return [value.strip()]
+    if isinstance(value, dict):
+        language_name = _metadata_text(value)
+        return [language_name] if language_name else None
+    if isinstance(value, list):
+        names = [
+            _metadata_text(item) if isinstance(item, dict) else item
+            for item in value
+        ]
+        return [item for item in names if isinstance(item, str) and item.strip()]
+    return None
+
+
+def _normalize_creator_entry(item: dict) -> dict | None:
+    """Converte um autor de CITATION.cff/DataCite/schema.org num criador."""
+
+    given = _metadata_text(item.get("given-names") or item.get("givenName"))
+    family = _metadata_text(item.get("family-names") or item.get("familyName"))
+    creator = dict(item)
+
+    creator_name = _metadata_text(
+        item.get("creatorName")
+        or item.get("creator_name")
+        or item.get("name")
+    )
+    if creator_name and "name" not in creator:
+        creator["name"] = creator_name
+    if "name" not in creator and (given or family):
+        creator["name"] = " ".join(part for part in (given, family) if part)
+
+    orcid = _metadata_text(
+        creator.get("orcid_id")
+        or creator.get("orcid")
+        or creator.get("identifier")
+    )
+    if orcid and "orcid_id" not in creator:
+        creator["orcid_id"] = orcid
+    if creator.get("orcid_id") and not creator.get("creator_type"):
+        creator["creator_type"] = "person"
+
+    return creator if creator.get("name") else None
+
+
+def _normalize_creators(value: Any) -> list[dict] | None:
+    if isinstance(value, dict):
+        # Ex.: DataCite {"creators": {"creator": [...]}}
+        nested = next(
+            (
+                item
+                for key, item in value.items()
+                if _normalized_key(key) in CREATOR_CONTAINER_KEYS
+            ),
+            None,
+        )
+        value = nested if nested is not None else value
+        if isinstance(value, dict):
+            value = [value]
+
+    if isinstance(value, str):
+        return [
+            {"name": name}
+            for name in (
+                item.strip() for item in re.split(r"\s+and\s+", value)
+            )
+            if name
+        ]
+
+    if isinstance(value, list):
+        creators = []
+        for item in value:
+            if isinstance(item, str):
+                creators.append({"name": item.strip()})
+            elif isinstance(item, dict):
+                creator = _normalize_creator_entry(item)
+                if creator:
+                    creators.append(creator)
+        return creators
+
+    return None
+
+
+def _normalize_structured_value(field_name: str, value: Any) -> Any:
+    """Normaliza o valor bruto encontrado num ficheiro para o formato do campo."""
+
+    if field_name in TEXT_FIELDS:
+        value = _metadata_text(value)
+    elif field_name == "number_of_records":
+        value = _normalize_number_of_records(value)
+    elif field_name == "keywords":
+        value = _normalize_keywords(value)
+    elif field_name == "language":
+        value = _normalize_language(value)
+    elif field_name == "creators":
+        value = _normalize_creators(value)
+
+    # Licenças que não passam a validação (texto livre) não são sugeridas.
+    if field_name == "license" and value and validate_license(value):
+        value = None
+    if isinstance(value, date):
+        value = value.isoformat()
+    return value
+
+
+def _structured_evidence_records(repository_data: dict) -> list[dict[str, Any]]:
+    """Percorre todos os ficheiros estruturados lidos e recolhe os factos.
+
+    Cada registo tem ``field``, ``value``, ``source`` e ``evidence``. Ficheiros
+    ilegíveis ou com sintaxe inválida são ignorados.
+    """
+
+    records: list[dict[str, Any]] = []
 
     for source in documentation_sources(repository_data):
         path = source["path"]
-        if Path(path).suffix.lower() not in {
-            ".json",
-            ".jsonld",
-            ".yaml",
-            ".yml",
-            ".toml",
-            ".cff",
-            ".xml",
-            ".bib",
-            ".ini",
-            ".cfg",
-        }:
+        if Path(path).suffix.lower() not in STRUCTURED_EXTENSIONS:
             continue
 
         try:
             document = _parse_metadata_document(path, source["content"])
         except (
-            configparser.Error,
-            json.JSONDecodeError,
-            tomllib.TOMLDecodeError,
-            yaml.YAMLError,
-            ET.ParseError,
+                configparser.Error,
+                json.JSONDecodeError,
+                tomllib.TOMLDecodeError,
+                yaml.YAMLError,
+                ET.ParseError,
         ):
             continue
         if not isinstance(document, (dict, list)):
             continue
 
-        for field_name, aliases in field_keys.items():
+        for field_name, aliases in FIELD_ALIASES.items():
             value = _find_metadata_value(document, aliases)
+
+            # Título: se não houver chave "title", usar o "name" do nó Dataset.
             if (
-                field_name == "title"
-                and not has_value(value)
-                and isinstance(document, dict)
+                    field_name == "title"
+                    and not has_value(value)
+                    and isinstance(document, dict)
             ):
                 dataset_node = _find_dataset_node(document)
                 value = document.get("name") or (
-                    dataset_node.get("name")
-                    if dataset_node
-                    else None
+                    dataset_node.get("name") if dataset_node else None
                 )
-            if field_name in {
-                "title",
-                "description",
-                "date_published",
-                "license",
-                "dataset_type",
-                "data_modality",
-            }:
-                value = _metadata_text(value)
-            elif field_name == "number_of_records":
-                text_value = _metadata_text(value)
-                if text_value:
-                    try:
-                        value = int(text_value.replace(",", "").replace("_", ""))
-                    except ValueError:
-                        value = None
-            elif field_name == "keywords":
-                if isinstance(value, str):
-                    value = [item.strip() for item in re.split(r"[,;]", value) if item.strip()]
-                elif isinstance(value, list):
-                    value = [
-                        item.strip()
-                        for item in value
-                        if isinstance(item, str) and item.strip()
-                    ]
-                else:
-                    value = None
-            elif field_name == "language":
-                if isinstance(value, str):
-                    value = [value.strip()]
-                elif isinstance(value, dict):
-                    language_name = _metadata_text(value)
-                    value = [language_name] if language_name else None
-                elif isinstance(value, list):
-                    value = [
-                        _metadata_text(item) if isinstance(item, dict) else item
-                        for item in value
-                    ]
-                    value = [item for item in value if isinstance(item, str) and item.strip()]
-                else:
-                    value = None
-            elif field_name == "creators":
-                if isinstance(value, dict):
-                    nested_creators = next(
-                        (
-                            item
-                            for key, item in value.items()
-                            if _normalized_key(key) in CREATOR_CONTAINER_KEYS
-                        ),
-                        None,
-                    )
-                    value = nested_creators if nested_creators is not None else value
-                    if isinstance(value, dict):
-                        value = [value]
 
-                if isinstance(value, str):
-                    creator_names = [
-                        item.strip()
-                        for item in re.split(r"\s+and\s+", value)
-                        if item.strip()
-                    ]
-                    value = [{"name": name} for name in creator_names]
-                elif isinstance(value, list):
-                    creators = []
-                    for item in value:
-                        if isinstance(item, str):
-                            creators.append({"name": item.strip()})
-                        elif isinstance(item, dict):
-                            given = _metadata_text(item.get("given-names") or item.get("givenName"))
-                            family = _metadata_text(item.get("family-names") or item.get("familyName"))
-                            creator = dict(item)
-                            creator_name = _metadata_text(
-                                item.get("creatorName")
-                                or item.get("creator_name")
-                                or item.get("name")
-                            )
-                            if creator_name and "name" not in creator:
-                                creator["name"] = creator_name
-                            if "name" not in creator and (given or family):
-                                creator["name"] = " ".join(part for part in (given, family) if part)
-                            orcid = _metadata_text(
-                                creator.get("orcid_id")
-                                or creator.get("orcid")
-                                or creator.get("identifier")
-                            )
-                            if orcid and "orcid_id" not in creator:
-                                creator["orcid_id"] = orcid
-                            if creator.get("orcid_id") and not creator.get("creator_type"):
-                                creator["creator_type"] = "person"
-                            if creator.get("name"):
-                                creators.append(creator)
-                    value = creators
-                else:
-                    value = None
-
-            if field_name == "license" and value and validate_license(value):
-                value = None
-            if isinstance(value, date):
-                value = value.isoformat()
+            value = _normalize_structured_value(field_name, value)
 
             if has_value(value):
-                match = (
-                    value,
-                    path,
-                    f"Valor indicado explicitamente em metadados estruturados de {path}.",
-                )
-                evidence_records.append({
+                records.append({
                     "field": field_name,
                     "value": value,
                     "source": path,
-                    "evidence": match[2],
+                    "evidence": (
+                        f"Valor indicado explicitamente em metadados "
+                        f"estruturados de {path}."
+                    ),
                 })
-                extracted.setdefault(field_name, match)
 
-    return evidence_records if all_matches else extracted
+    return records
+
+
+def extract_structured_document_metadata(
+        repository_data: dict,
+        *,
+        all_matches: bool = False,
+) -> dict[str, tuple[Any, str, str]] | list[dict[str, Any]]:
+    """Extrai metadados de ficheiros estruturados (CFF, JSON, XML, TOML, ...).
+
+    - ``all_matches=True``: lista com todos os factos encontrados (usada para
+      dar contexto ao LLM).
+    - ``all_matches=False``: dicionário ``campo -> (valor, fonte, evidência)``
+      com a primeira ocorrência de cada campo.
+    """
+
+    records = _structured_evidence_records(repository_data)
+
+    if all_matches:
+        return records
+
+    extracted: dict[str, tuple[Any, str, str]] = {}
+    for record in records:
+        extracted.setdefault(
+            record["field"],
+            (record["value"], record["source"], record["evidence"]),
+        )
+    return extracted
 
 
 def _readme_title_and_description(
@@ -508,6 +564,8 @@ def _readme_title_and_description(
 
 
 def generate_title_from_filename(dataset_path: str | None) -> str | None:
+    """"iris_data-v2.csv" -> "Iris Data V2" (título de último recurso)."""
+
     if not dataset_path:
         return None
     stem = Path(dataset_path).stem
@@ -519,6 +577,11 @@ def generate_title_from_filename(dataset_path: str | None) -> str | None:
 
 
 def infer_language_from_names(repository_data: dict, dataset_inspection: dict | None) -> tuple[str, str] | None:
+    """Prevê o idioma só pelos nomes (repositório/ficheiro): baixa confiança.
+
+    Só devolve resultado quando os nomes apontam para um único idioma.
+    """
+
     repository = repository_data.get("repository", {})
     repository_name = str(repository.get("full_name") or "")
     dataset_path = str((dataset_inspection or {}).get("path") or "")
@@ -554,6 +617,13 @@ def apply_deterministic_metadata(
         repository_data: dict,
         dataset_inspection: dict | None = None,
 ) -> None:
+    """Aplica as regras determinísticas por cima das sugestões do LLM.
+
+    Metadados estruturados explícitos têm prioridade máxima (0.98) e
+    substituem o LLM; as restantes regras só preenchem campos vazios.
+    """
+
+    # ``dataset_inspection`` pode vir com ou sem o nível {"dataset": {...}}.
     dataset = (dataset_inspection or {}).get("dataset", dataset_inspection or {})
     dataset_path = dataset.get("path")
     structured = extract_structured_document_metadata(repository_data)
@@ -608,12 +678,12 @@ def apply_deterministic_metadata(
                 max(0, match.start() - 180):match.end() + 180
             ]
             if not (
-                re.search(r"\b(?:data|dataset)\b", context, re.IGNORECASE)
-                and re.search(
-                    r"\b(?:license|licen[cs]e|released|open data)\b",
-                    context,
-                    re.IGNORECASE,
-                )
+                    re.search(r"\b(?:data|dataset)\b", context, re.IGNORECASE)
+                    and re.search(
+                r"\b(?:license|licen[cs]e|released|open data)\b",
+                context,
+                re.IGNORECASE,
+            )
             ):
                 continue
             set_deterministic_suggestion(
@@ -685,6 +755,8 @@ async def extract_repository_metadata(
         repository_data: dict,
         dataset_inspection: dict | None = None,
 ) -> ExtractedMetadata:
+    """Pipeline completo: LLM + regras determinísticas + campos em falta."""
+
     payload = dict(repository_data)
     # Parse every downloaded structured metadata file before calling the LLM.
     # These facts let the model consider values even when source files exceed
