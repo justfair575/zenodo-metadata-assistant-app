@@ -1,3 +1,9 @@
+"""Revisão humana dos metadados: aceitar, editar ou rejeitar cada campo.
+
+Este módulo é a "porta" entre as sugestões da IA e os valores confirmados:
+nenhum campo passa a ``confirmed`` sem validação (formato, ORCID e ROR).
+"""
+
 from copy import deepcopy
 from typing import Any
 
@@ -9,6 +15,7 @@ from app.metadata_schema import (
     ConfirmedMetadataResponse,
     CreatorIdentity,
     MetadataField,
+    REQUIRED_FIELDS,
 )
 
 from app.orcid_service import (
@@ -33,25 +40,10 @@ from app.ror_service import (
 
 
 # ============================================================
-# CAMPOS OBRIGATÓRIOS
-# ============================================================
-
-REQUIRED_FIELDS = [
-    "title",
-    "description",
-    "creators",
-    "license",
-    "date_published",
-    "dataset_type",
-    "data_modality",
-]
-
-
-# ============================================================
 # CONVERSÃO DE CRIADORES PARA VALIDAÇÃO GERAL
 # ============================================================
 
-def _creator_values_for_general_validation(
+def creator_values_for_validation(
         value: Any,
 ) -> Any:
     """
@@ -328,6 +320,56 @@ async def verify_orcid_people(
 
     return creators
 
+async def verify_creator_identities(
+        creators: list[CreatorIdentity],
+) -> list[CreatorIdentity]:
+    """Valida ORCID e ROR e usa os nomes devolvidos pelos registos oficiais."""
+
+    verified_people = await verify_orcid_people(creators)
+    return await _verify_ror_organizations(verified_people)
+
+
+# ============================================================
+# VERIFICAÇÃO ANTES DE GERAR O CROISSANT
+# ============================================================
+
+def collect_generation_blockers(
+        metadata,
+) -> tuple[list[str], dict[str, list[str]]]:
+    """Lista o que impede a geração do Croissant.
+
+    Devolve ``(campos_pendentes, erros_por_campo)``. Um campo obrigatório
+    está pendente se não estiver confirmado ou estiver vazio; os confirmados
+    são validados outra vez, para que um pedido direto à API não consiga
+    contornar as regras aplicadas durante a revisão.
+    """
+
+    pending_fields: list[str] = []
+    field_errors: dict[str, list[str]] = {}
+
+    for field_name in REQUIRED_FIELDS:
+        field = getattr(metadata, field_name)
+
+        if field.status != "confirmed" or is_empty(field.value):
+            pending_fields.append(field_name)
+            continue
+
+        # O validador genérico trabalha com dicionários; os criadores
+        # chegam como CreatorIdentity.
+        value = (
+            creator_values_for_validation(field.value)
+            if field_name == "creators"
+            else field.value
+        )
+
+        errors = validate_metadata_field(field_name, value)
+
+        if errors:
+            field_errors[field_name] = errors
+
+    return pending_fields, field_errors
+
+
 # ============================================================
 # APLICAR REVISÕES
 # ============================================================
@@ -335,13 +377,17 @@ async def verify_orcid_people(
 async def apply_metadata_reviews(
         request: ConfirmMetadataRequest,
 ) -> ConfirmedMetadataResponse:
+    """Aplica as revisões pedidas e devolve o estado de confirmação.
+
+    O pedido original não é alterado (trabalha-se sobre uma cópia).
+    """
 
     metadata = deepcopy(
         request.metadata
     )
 
-    # Confirmed creator values are re-checked against the public registries,
-    # including requests that bypass the explicit review action.
+    # 1. Criadores já confirmados são sempre revalidados nos registos
+    #    ORCID/ROR, mesmo que o pedido não inclua uma revisão explícita.
 
     creators_field = metadata.creators
 
@@ -353,16 +399,12 @@ async def apply_metadata_reviews(
         creators_to_verify = _validate_creator_identities(
             creators_field.value
         )
-        creators_to_verify = await verify_orcid_people(
-            creators_to_verify,
-        )
-
-        creators_field.value = await _verify_ror_organizations(
+        creators_field.value = await verify_creator_identities(
             creators_to_verify
         )
 
     # ========================================================
-    # 2. PROCESSAR AS REVISÕES
+    # 2. PROCESSAR AS REVISÕES (uma por campo)
     # ========================================================
 
     for field_name, review in request.reviews.items():
@@ -454,11 +496,11 @@ async def apply_metadata_reviews(
             )
 
         # ====================================================
-        # 4. VALIDAÇÃO GERAL
+        # 3. VALIDAÇÃO GERAL
         # ====================================================
 
         general_validation_value = (
-            _creator_values_for_general_validation(
+            creator_values_for_validation(
                 value_to_validate
             )
             if field_name == "creators"
@@ -485,7 +527,7 @@ async def apply_metadata_reviews(
             )
 
         # ====================================================
-        # 5. VALIDAÇÃO ESPECÍFICA DOS CRIADORES
+        # 4. VALIDAÇÃO ESPECÍFICA DOS CRIADORES (ORCID/ROR nos registos)
         # ====================================================
 
         if field_name == "creators":
@@ -495,16 +537,12 @@ async def apply_metadata_reviews(
                     value_to_validate
                 )
             )
-            value_to_validate = await verify_orcid_people(value_to_validate)
-
-            value_to_validate = (
-                await _verify_ror_organizations(
-                    value_to_validate
-                )
+            value_to_validate = await verify_creator_identities(
+                value_to_validate
             )
 
         # ====================================================
-        # 6. CONFIRMAR CAMPO
+        # 5. CONFIRMAR CAMPO
         # ====================================================
 
         field.value = value_to_validate
@@ -512,7 +550,7 @@ async def apply_metadata_reviews(
         field.status = "confirmed"
 
     # ========================================================
-    # 7. IDENTIFICAR CAMPOS PENDENTES E REJEITADOS
+    # 3. IDENTIFICAR CAMPOS PENDENTES E REJEITADOS
     # ========================================================
 
     pending_fields = []
@@ -550,7 +588,7 @@ async def apply_metadata_reviews(
     )
 
     # ========================================================
-    # 8. RESPOSTA
+    # 4. RESPOSTA
     # ========================================================
 
     return ConfirmedMetadataResponse(

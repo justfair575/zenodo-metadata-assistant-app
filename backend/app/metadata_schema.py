@@ -10,6 +10,23 @@ from pydantic import (
     model_validator,
 )
 
+"""Modelos de dados partilhados por extração, revisão e geração Croissant.
+
+Cada campo de metadados é um ``MetadataField`` com dois valores distintos:
+``suggested_value`` (proposto pela IA/regras) e ``value`` (confirmado pelo
+utilizador). Só ``value`` entra no Croissant.
+"""
+
+# Contrato comum para extração, revisão, validação e geração Croissant.
+REQUIRED_FIELDS = (
+    "title",
+    "description",
+    "creators",
+    "license",
+    "date_published",
+    "dataset_type",
+    "data_modality",
+)
 
 ReviewStatus = Literal[
     "suggested",
@@ -516,6 +533,7 @@ class ConfirmMetadataRequest(BaseModel):
 
     reviews: dict[str, FieldReview]
 
+    # Reservado: o frontend atual não o envia e o backend não o utiliza.
     # Token opaco emitido pelo backend após autenticação ORCID.
     # Nunca deve conter o access token OAuth da ORCID.
     orcid_session_token: str | None = Field(

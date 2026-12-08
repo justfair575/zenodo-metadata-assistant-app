@@ -770,9 +770,9 @@ a {
 body {
   color: var(--ink);
   background:
-    radial-gradient(ellipse at 8% 0%, rgba(66, 139, 101, .12), transparent 34rem),
-    radial-gradient(ellipse at 96% 14%, rgba(213, 181, 115, .10), transparent 28rem),
-    #f3f6f4;
+          radial-gradient(ellipse at 8% 0%, rgba(66, 139, 101, .12), transparent 34rem),
+          radial-gradient(ellipse at 96% 14%, rgba(213, 181, 115, .10), transparent 28rem),
+          #f3f6f4;
 }
 
 .page {

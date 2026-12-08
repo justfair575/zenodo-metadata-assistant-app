@@ -1,6 +1,66 @@
 ﻿# Zenodo Metadata Assistant
 
-Aplicação web para analisar repositórios GitHub com datasets, rever metadados sugeridos, gerar uma descrição Croissant (JSON-LD) validada e publicá-la como depósito no Zenodo.
+Aplicação web para analisar repositórios GitHub com datasets, rever metadados, gerar descrições Croissant e publicá-las no Zenodo.
+
+## Executar localmente
+
+### Requisitos
+
+- Python 3.12 ou compatível com as dependências do projeto.
+- Node.js e npm.
+- Ollama instalado e em execução, com o modelo configurado (por omissão, `llama3.2`).
+
+### Preparar o backend
+
+Na raiz do projeto, cria o ambiente virtual e instala as dependências:
+
+```powershell
+cd backend
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+```
+
+Copia `.env.example` para `backend/.env` e preenche apenas as credenciais das integrações que pretendes usar. Mantém `ZENODO_ACCESS_TOKEN` vazio enquanto a app estiver exposta publicamente, a menos que tenhas protegido o acesso e estejas consciente de que as publicações usam esse token.
+
+Inicia a API:
+
+```powershell
+uvicorn app.main:app --reload
+```
+
+A API fica em `http://localhost:8000`.
+
+### Preparar o frontend
+
+Abre outra janela do PowerShell, na raiz do projeto:
+
+```powershell
+cd frontend
+npm install
+npm run dev
+```
+
+Abre <http://localhost:5173>. O servidor Vite encaminha automaticamente os pedidos `/api` e `/health` para o backend local.
+
+## Partilhar temporariamente com ngrok
+
+Mantém o backend e o frontend em execução. Instala e configura o ngrok seguindo o [guia oficial](https://ngrok.com/docs/getting-started/) e, numa terceira janela, executa:
+
+```powershell
+ngrok http 5173
+```
+
+Partilha o endereço HTTPS apresentado pelo ngrok. O teu computador, o backend, o frontend e o Ollama têm de permanecer ligados enquanto os colegas usam a app. Sem uma Traffic Policy de autenticação, qualquer pessoa que tenha o link consegue aceder. Não exponhas um token Zenodo ativo num backend acessível publicamente: a app usa o token configurado no servidor para as publicações.
+
+## Integrações e segredos
+
+- `GITHUB_TOKEN` é opcional e aumenta os limites da API GitHub.
+- `ZENODO_ACCESS_TOKEN` é necessário para publicar e deve ser um token pessoal. A publicação usa o token configurado no backend.
+- ORCID público pode ser consultado sem credenciais. O login OAuth requer credenciais de uma aplicação ORCID e um URL de retorno configurado.
+- `OLLAMA_MODEL` define o modelo local usado para extração automática.
+
+O `.env` real é local e está excluído do Git. Nunca coloques tokens no frontend nem os partilhes.
 
 ## Funcionalidades
 
@@ -8,52 +68,5 @@ Aplicação web para analisar repositórios GitHub com datasets, rever metadados
 - Inspeciona CSV/TSV, JSON, JSONL/NDJSON e texto simples; extrai sugestões de metadados com Ollama e revisão humana.
 - Valida identificadores ORCID/ROR e os campos necessários antes de gerar Croissant com `mlcroissant`.
 - Permite descarregar `croissant.json` e publicar o ficheiro num depósito Zenodo, incluindo Sandbox.
-- O envio cria o depósito, define título/descrição a partir dos metadados, carrega o JSON-LD e publica-o. A publicação é imediata e pode receber DOI.
 
-## Tecnologias
-
-- Frontend: React, TypeScript, Vite e CSS.
-- Backend: Python, FastAPI, Pydantic e HTTPX.
-- Integrações: GitHub API, Zenodo Deposit API, Ollama, ORCID, ROR e `mlcroissant`.
-- Dependências Python em `backend/requirements.txt`; dependências JavaScript em `frontend/package.json`.
-
-## Publicar no Zenodo
-
-Depois de gerar um Croissant válido, basta carregar no botão **Publicar no Zenodo**. Cria um personal access token nas definições da conta Sandbox, com permissões `deposit:write` e `deposit:actions`, e guarda-o como `ZENODO_ACCESS_TOKEN` no `backend/.env`. Define `ZENODO_BASE_URL=https://sandbox.zenodo.org`. O backend usa o token como Bearer; não é necessário `client_id`/`client_secret` nem chamar `/oauth/token`. Reinicia o backend depois de alterar o `.env`. Nunca coloques o token no frontend nem o partilhes. Para produção, usa um token de produção e define `ZENODO_BASE_URL=https://zenodo.org`.
-
-Cada envio cria um depósito novo e inclui `croissant.json`; o dataset original do GitHub não é carregado para o Zenodo.
-
-## Estrutura
-
-- `frontend/` — interface React e TypeScript.
-- `backend/` — API e lógica de análise, extração, revisão e validação.
-- `frontend/src/App.tsx` — fluxo da aplicação e integração com a API.
-- `backend/app/main.py` — endpoints FastAPI, incluindo publicação Zenodo.
-
-## Executar localmente
-
-### Backend
-
-```bash
-cd backend
-python -m venv .venv
-# Windows: .venv\Scripts\Activate.ps1
-pip install -r requirements.txt
-uvicorn app.main:app --reload
-```
-
-A API fica em `http://localhost:8000`. A extração de metadados requer Ollama e o modelo definido na configuração do backend.
-
-### Frontend
-
-```bash
-cd frontend
-npm install
-npm run dev
-```
-
-O frontend espera a API em `http://localhost:8000`.
-
-## Limitações
-
-A inspeção suporta CSV/TSV, JSON, JSONL/NDJSON e texto simples. A geração Croissant está limitada a CSV/TSV e datasets até 1 MB nesta versão. A publicação envia apenas o ficheiro Croissant, não os dados. Para desenvolvimento, executa `npm run build` e `npm run lint` na pasta `frontend`.
+A publicação cria um depósito novo e envia apenas `croissant.json`; não carrega os dados originais do GitHub.

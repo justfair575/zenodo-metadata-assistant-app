@@ -18,10 +18,16 @@ from urllib.parse import quote, urlencode, urlsplit
 
 import httpx
 
+from dotenv import load_dotenv
+
 from app.metadata_schema import (
     is_valid_orcid,
     normalize_orcid,
 )
+
+# As variáveis abaixo são lidas no momento da importação, por isso o .env
+# tem de estar carregado antes (idempotente: main.py também o faz).
+load_dotenv()
 
 
 ORCID_CLIENT_ID = os.getenv(
@@ -58,7 +64,12 @@ _ALLOWED_ORCID_BASE_URLS = {
 }
 
 
+# Armazenamento em memória (perde-se ao reiniciar o servidor):
+#   state OAuth -> instante de expiração (proteção contra CSRF)
 _PENDING_ORCID_STATES: dict[str, float] = {}
+
+# ORCID iD -> tokens OAuth. Guardados só no backend; reservados para uso futuro
+# (o frontend atual não os utiliza).
 
 _AUTHENTICATED_ORCID_TOKENS: dict[
     str,
@@ -70,6 +81,8 @@ _AUTHENTICATED_CREATOR_SESSIONS: dict[
     dict[str, Any],
 ] = {}
 
+# Token "client credentials" (/read-public) reutilizado até expirar,
+# para não pedir um token novo a cada validação de ORCID.
 _PUBLIC_API_ACCESS_TOKEN: str | None = None
 _PUBLIC_API_TOKEN_EXPIRES_AT = 0.0
 
@@ -91,6 +104,8 @@ class ORCIDNameUnavailableError(ORCIDServiceError):
 
 
 def _public_api_base_url() -> str:
+    """Host da API pública: sandbox ou produção, conforme ORCID_API_BASE_URL."""
+
     if ORCID_API_BASE_URL == "https://sandbox.orcid.org":
         return "https://pub.sandbox.orcid.org"
     return "https://pub.orcid.org"
@@ -99,6 +114,8 @@ def _public_api_base_url() -> str:
 async def _get_public_api_access_token(
         client: httpx.AsyncClient,
 ) -> str:
+    """Obtém (e coloca em cache) o token de leitura pública da API ORCID."""
+
     global _PUBLIC_API_ACCESS_TOKEN
     global _PUBLIC_API_TOKEN_EXPIRES_AT
 
@@ -288,6 +305,7 @@ def _validate_configuration() -> None:
 # ============================================================
 
 def create_orcid_authorization_url() -> str:
+    """Gera o URL de autorização ORCID com um ``state`` aleatório de uso único."""
 
     _validate_configuration()
 
@@ -328,6 +346,7 @@ def create_orcid_authorization_url() -> str:
 # ============================================================
 
 def consume_orcid_state(state: str) -> bool:
+    """Invalida o ``state`` (uso único) e indica se ainda era válido."""
 
     expires_at = _PENDING_ORCID_STATES.pop(
         state,
@@ -480,6 +499,12 @@ async def exchange_orcid_authorization_code(
         code: str,
         state: str,
 ) -> dict[str, Any]:
+    """Troca o código OAuth por token e identidade (ORCID iD + nome público).
+
+    Devolve um token de sessão opaco para a aplicação: o token OAuth da ORCID
+    nunca sai do backend. Lança ``ValueError`` (state inválido) ou
+    ``RuntimeError`` (falha de comunicação ou identidade incompleta).
+    """
 
     _validate_configuration()
 

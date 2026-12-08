@@ -78,7 +78,7 @@ def normalize_ror_id(value: str) -> str:
     return value.lower()
 
 
-def normalize_ror_url(value: str) -> str:
+def normalize_ror_url(value: str) -> str:  # não usada atualmente
     """Devolve o URL canónico de um ROR iD."""
 
     return f"https://ror.org/{normalize_ror_id(value)}"

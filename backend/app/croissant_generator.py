@@ -1,3 +1,10 @@
+"""Geração do ficheiro Croissant (JSON-LD) a partir dos metadados confirmados.
+
+O Croissant Baker gera a estrutura técnica (ficheiros, campos, SHA-256) e
+este módulo acrescenta os valores confirmados pelo utilizador. O resultado é
+validado com mlcroissant antes de ser devolvido.
+"""
+
 import json
 from pathlib import Path
 from typing import Any
@@ -12,32 +19,44 @@ from app.metadata_schema import (
     CreatorIdentity,
     ExtractedMetadata,
     MetadataField,
+    REQUIRED_FIELDS,
 )
+from app.metadata_validation import is_empty
 
 
-REQUIRED_FIELDS = [
-    "title",
-    "description",
-    "creators",
-    "license",
-    "date_published",
-    "dataset_type",
-    "data_modality",
-]
+def resolve_dataset_path(directory: str | Path, relative_path: str) -> Path:
+    """Resolve ``relative_path`` dentro de ``directory`` (anti path-traversal).
 
+    Rejeita caminhos absolutos, unidades Windows, ``..`` e barras invertidas,
+    e confirma que o caminho final continua dentro da pasta indicada.
+    """
 
-def is_empty(value: Any) -> bool:
+    directory = Path(directory).resolve()
+    path = Path(relative_path)
 
-    if value is None:
-        return True
+    if (
+            path.is_absolute()
+            or path.drive
+            or ".." in path.parts
+            or "\\" in relative_path
+    ):
+        raise HTTPException(
+            status_code=422,
+            detail="Caminho do dataset inválido.",
+        )
 
-    if isinstance(value, str):
-        return not value.strip()
+    resolved = (directory / path).resolve()
 
-    if isinstance(value, (list, dict)):
-        return len(value) == 0
+    try:
+        resolved.relative_to(directory)
 
-    return False
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail="Caminho do dataset fora da pasta temporária.",
+        ) from exc
+
+    return resolved
 
 
 def get_confirmed_value(
@@ -270,7 +289,7 @@ def build_croissant(
         URL do repositório GitHub.
 
     metadata:
-        Metadados do GG ADS, com estados de confirmação.
+        Metadados da aplicação, com estados de confirmação.
 
     inspection:
         Resultado de inspect_dataset_in_repository().
@@ -289,29 +308,10 @@ def build_croissant(
     output_path = Path(output_path).resolve()
 
     relative_path = Path(dataset_relative_path)
-
-    if (
-            relative_path.is_absolute()
-            or ".." in relative_path.parts
-            or "\\" in dataset_relative_path
-    ):
-        raise HTTPException(
-            status_code=422,
-            detail="Caminho local do dataset inválido.",
-        )
-
-    local_dataset = (
-            dataset_directory / relative_path
-    ).resolve()
-
-    try:
-        local_dataset.relative_to(dataset_directory)
-
-    except ValueError as exc:
-        raise HTTPException(
-            status_code=422,
-            detail="O dataset tem de estar dentro do diretório temporário.",
-        ) from exc
+    local_dataset = resolve_dataset_path(
+        dataset_directory,
+        dataset_relative_path,
+    )
 
     if not local_dataset.is_file():
         raise HTTPException(
@@ -388,7 +388,7 @@ def build_croissant(
     )
 
     # 6. Gerar e guardar o documento inicial.
-    # A validação será feita depois de integrar os campos do GG ADS.
+    # A validação será feita depois de integrar os campos da aplicação.
 
     output_path.parent.mkdir(
         parents=True,
@@ -456,7 +456,7 @@ def build_croissant(
     for distribution in distributions:
         distribution["contentUrl"] = source_content_url
 
-    # 10. Garantir os valores confirmados do GG ADS no documento final.
+    # 10. Garantir os valores confirmados pelo utilizador no documento final.
 
     croissant["name"] = values["title"]
     croissant["description"] = values["description"]

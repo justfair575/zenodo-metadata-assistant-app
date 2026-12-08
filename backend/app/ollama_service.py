@@ -1,3 +1,10 @@
+"""Integração com o Ollama (LLM local) para sugerir metadados.
+
+O modelo recebe documentação do repositório e a inspeção do dataset e devolve
+um JSON com sugestões (valor, fonte, evidência e confiança). Nada é confirmado
+aqui: todas as sugestões ficam com ``status="suggested"`` até o utilizador as
+rever na interface.
+"""
 
 import json
 import os
@@ -12,9 +19,11 @@ from pydantic import ValidationError
 from app.metadata_schema import ExtractedMetadata
 
 
+# Idempotente: garante que o .env foi lido mesmo quando este módulo é
+# importado diretamente (por exemplo, nos testes).
 load_dotenv()
 
-
+# --- Configuração (variáveis de ambiente) ------------------------------------
 OLLAMA_URL = os.getenv(
     "OLLAMA_URL",
     "http://localhost:11434",
@@ -30,6 +39,8 @@ OLLAMA_TIMEOUT = float(
 )
 
 
+# Instruções fixas do modelo. Os testes (test_suggestion_confidence.py)
+# verificam algumas frases-chave: alterar com cuidado.
 SYSTEM_PROMPT = """
 You are an expert dataset metadata extraction assistant.
 
@@ -256,6 +267,55 @@ Return only valid JSON matching the requested structure.
 """
 
 
+# Expressões que identificam um idioma na evidência devolvida pelo modelo
+# (em inglês e na língua nativa). Chave = nome completo do idioma.
+LANGUAGE_PATTERNS = {
+    "English": [
+        r"\benglish\b",
+    ],
+    "Portuguese": [
+        r"\bportuguese\b",
+        r"\bportugu[eê]s\b",
+    ],
+    "Spanish": [
+        r"\bspanish\b",
+        r"\bespañol\b",
+        r"\bespanhol\b",
+    ],
+    "French": [
+        r"\bfrench\b",
+        r"\bfrançais\b",
+        r"\bfranc[eê]s\b",
+    ],
+    "German": [
+        r"\bgerman\b",
+        r"\bdeutsch\b",
+    ],
+    "Italian": [
+        r"\bitalian\b",
+        r"\bitaliano\b",
+    ],
+    "Japanese": [
+        r"\bjapanese\b",
+    ],
+    "Chinese": [
+        r"\bchinese\b",
+    ],
+    "Arabic": [
+        r"\barabic\b",
+    ],
+    "Russian": [
+        r"\brussian\b",
+    ],
+    "Dutch": [
+        r"\bdutch\b",
+    ],
+    "Korean": [
+        r"\bkorean\b",
+    ],
+}
+
+
 def apply_language_suggestion_from_evidence(
         metadata: ExtractedMetadata,
 ) -> None:
@@ -281,55 +341,9 @@ def apply_language_suggestion_from_evidence(
 
     evidence_lower = evidence_text.lower()
 
-    language_patterns = {
-        "English": [
-            r"\benglish\b",
-        ],
-        "Portuguese": [
-            r"\bportuguese\b",
-            r"\bportugu[eê]s\b",
-        ],
-        "Spanish": [
-            r"\bspanish\b",
-            r"\bespañol\b",
-            r"\bespanhol\b",
-        ],
-        "French": [
-            r"\bfrench\b",
-            r"\bfrançais\b",
-            r"\bfranc[eê]s\b",
-        ],
-        "German": [
-            r"\bgerman\b",
-            r"\bdeutsch\b",
-        ],
-        "Italian": [
-            r"\bitalian\b",
-            r"\bitaliano\b",
-        ],
-        "Japanese": [
-            r"\bjapanese\b",
-        ],
-        "Chinese": [
-            r"\bchinese\b",
-        ],
-        "Arabic": [
-            r"\barabic\b",
-        ],
-        "Russian": [
-            r"\brussian\b",
-        ],
-        "Dutch": [
-            r"\bdutch\b",
-        ],
-        "Korean": [
-            r"\bkorean\b",
-        ],
-    }
-
     detected_languages = []
 
-    for language_name, patterns in language_patterns.items():
+    for language_name, patterns in LANGUAGE_PATTERNS.items():
 
         if any(
                 re.search(pattern, evidence_lower)
@@ -359,15 +373,33 @@ def apply_language_suggestion_from_evidence(
         language_field.confidence = min(
             language_field.confidence or 0.48,
             0.60,
-        )
+            )
     else:
         language_field.confidence = max(
             language_field.confidence or 0,
             0.90,
-        )
+            )
+
+
+def _empty_suggestion(value=None) -> dict:
+    """Campo vazio no formato pedido ao modelo (ver ``build_prompt``)."""
+
+    return {
+        "value": value,
+        "source": None,
+        "evidence": None,
+        "confidence": 0,
+        "status": "suggested",
+    }
 
 
 def build_prompt(repository_data: dict) -> str:
+    """Constrói o prompt do utilizador com um orçamento de contexto limitado.
+
+    O orçamento é repartido pelas fontes lidas para que um README longo não
+    esconda os restantes ficheiros de metadados (o contexto do modelo local é
+    pequeno: ``num_ctx`` = 12288 tokens).
+    """
 
     repository = repository_data.get(
         "repository",
@@ -393,7 +425,7 @@ def build_prompt(repository_data: dict) -> str:
     readable_sources = [
         item for item in metadata_files
         if item.get("status") == "read"
-        and isinstance(item.get("content"), str)
+           and isinstance(item.get("content"), str)
     ]
     raw_source_budget = 12_000
     per_source_budget = min(
@@ -422,7 +454,7 @@ def build_prompt(repository_data: dict) -> str:
     per_document_evidence_budget = max(
         80,
         structured_budget // max(1, len(evidence_by_source)),
-    )
+        )
     structured_summaries = []
     for source, facts in evidence_by_source.items():
         fact_text = "; ".join(
@@ -548,100 +580,21 @@ Only suggest properties supported by the available sources.
 Do not infer the language of a dataset from the README language.
 """
 
+    # Estrutura pedida ao modelo: um objeto por campo de metadados.
     output_schema = {
-
-        "title": {
-            "value": None,
-            "source": None,
-            "evidence": None,
-            "confidence": 0,
-            "status": "suggested",
-        },
-
-        "description": {
-            "value": None,
-            "source": None,
-            "evidence": None,
-            "confidence": 0,
-            "status": "suggested",
-        },
-
-        "creators": {
-            "value": [],
-            "source": None,
-            "evidence": None,
-            "confidence": 0,
-            "status": "suggested",
-        },
-
-        "license": {
-            "value": None,
-            "source": None,
-            "evidence": None,
-            "confidence": 0,
-            "status": "suggested",
-        },
-
-        "date_published": {
-            "value": None,
-            "source": None,
-            "evidence": None,
-            "confidence": 0,
-            "status": "suggested",
-        },
-
-        "keywords": {
-            "value": [],
-            "source": None,
-            "evidence": None,
-            "confidence": 0,
-            "status": "suggested",
-        },
-
-        "dataset_type": {
-            "value": None,
-            "source": None,
-            "evidence": None,
-            "confidence": 0,
-            "status": "suggested",
-        },
-
-        "machine_learning_task": {
-            "value": [],
-            "source": None,
-            "evidence": None,
-            "confidence": 0,
-            "status": "suggested",
-        },
-
-        "data_modality": {
-            "value": None,
-            "source": None,
-            "evidence": None,
-            "confidence": 0,
-            "status": "suggested",
-        },
-
-        "language": {
-            "value": None,
-            "source": None,
-            "evidence": None,
-            "confidence": 0,
-            "status": "suggested",
-        },
-
-        "number_of_records": {
-            "value": None,
-            "source": None,
-            "evidence": None,
-            "confidence": 0,
-            "status": "suggested",
-        },
-
+        "title": _empty_suggestion(),
+        "description": _empty_suggestion(),
+        "creators": _empty_suggestion([]),
+        "license": _empty_suggestion(),
+        "date_published": _empty_suggestion(),
+        "keywords": _empty_suggestion([]),
+        "dataset_type": _empty_suggestion(),
+        "machine_learning_task": _empty_suggestion([]),
+        "data_modality": _empty_suggestion(),
+        "language": _empty_suggestion(),
+        "number_of_records": _empty_suggestion(),
         "splits": {},
-
         "additional_information": [],
-
         "missing_information": [],
     }
 
@@ -703,9 +656,29 @@ Do not use a source or evidence that does not support the value.
 """
 
 
+def _limit_to_single_task(metadata: ExtractedMetadata) -> None:
+    """A IA só pode propor uma tarefa principal.
+
+    A interface permite ao utilizador escolher várias tarefas depois.
+    """
+
+    task_field = metadata.machine_learning_task
+
+    for attribute in ("suggested_value", "value"):
+        task_values = getattr(task_field, attribute)
+
+        if isinstance(task_values, list) and len(task_values) > 1:
+            setattr(task_field, attribute, task_values[:1])
+
+
 async def extract_with_ollama(
         repository_data: dict,
 ) -> ExtractedMetadata:
+    """Pede sugestões de metadados ao Ollama e valida a resposta.
+
+    Traduz falhas do serviço em erros HTTP (503 indisponível, 504 timeout,
+    502 resposta inválida).
+    """
 
     prompt = build_prompt(repository_data)
 
@@ -769,24 +742,7 @@ async def extract_with_ollama(
             # A evidência original não é alterada.
             apply_language_suggestion_from_evidence(metadata)
 
-            # A interface permite várias tarefas escolhidas pelo utilizador,
-            # mas a IA só pode propor uma tarefa principal.
-            task_field = metadata.machine_learning_task
-
-            for attribute in ("suggested_value", "value"):
-
-                task_values = getattr(
-                    task_field,
-                    attribute,
-                )
-
-                if isinstance(task_values, list) and len(task_values) > 1:
-
-                    setattr(
-                        task_field,
-                        attribute,
-                        task_values[:1],
-                    )
+            _limit_to_single_task(metadata)
 
             return metadata
 
