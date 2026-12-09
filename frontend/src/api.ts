@@ -33,6 +33,17 @@ export function getErrorMessage(data: unknown, fallback: string): string {
       "message" in detail &&
       typeof detail.message === "string"
   ) {
+    const quality = "quality" in detail ? detail.quality : undefined;
+    if (typeof quality === "object" && quality !== null) {
+      const errors = "errors" in quality && Array.isArray(quality.errors)
+          ? quality.errors.filter((item): item is string => typeof item === "string")
+          : [];
+      const warnings = "warnings" in quality && Array.isArray(quality.warnings)
+          ? quality.warnings.filter((item): item is string => typeof item === "string")
+          : [];
+      return [detail.message, ...errors.map((item) => `Erro: ${item}`), ...warnings.map((item) => `Aviso: ${item}`)].join("\n");
+    }
+
     const pending = "pending_fields" in detail ? detail.pending_fields : undefined;
 
     if (Array.isArray(pending) && pending.length > 0) {

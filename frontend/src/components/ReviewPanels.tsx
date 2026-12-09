@@ -82,7 +82,7 @@ export function CroissantGenerationPanel({
         {!formatSupported && (
             <p className="message warning" role="status">
               A inspeção e as sugestões estão disponíveis para este
-              formato, mas a geração Croissant aceita atualmente CSV e TSV.
+              formato, mas a geração Croissant aceita CSV, TSV, XLSX e XLS.
             </p>
         )}
 

@@ -52,6 +52,14 @@ export const FIELD_LABELS: Record<MetadataFieldName, string> = {
   number_of_records: "Número de registos",
 };
 
+export const DATASET_TYPE_OPTIONS = [
+  "Tabular", "Textual", "Semi-structured", "Time Series", "Log-based", "Hierarchical", "Graph-based",
+] as const;
+
+export const DATA_MODALITY_OPTIONS = [
+  "Tabular", "Textual", "Semiestruturada", "Imagem", "Áudio", "Vídeo", "Séries temporais", "Geoespacial", "Multimodal",
+] as const;
+
 // Código ISO 639-1 -> nome do idioma. O backend valida CÓDIGOS, enquanto a IA
 // sugere NOMES completos: a interface converte entre os dois.
 export const LANGUAGE_CODE_NAMES: Record<string, string> = {

@@ -1,4 +1,4 @@
-import { FIELD_LABELS, LANGUAGE_CODE_NAMES } from "../constants";
+import { DATASET_TYPE_OPTIONS, DATA_MODALITY_OPTIONS, FIELD_LABELS, LANGUAGE_CODE_NAMES } from "../constants";
 import type { MetadataFieldName } from "../types";
 import { getLocalDate } from "../utils/metadata";
 
@@ -20,6 +20,12 @@ export function FieldEditor({
   languageValue,
 }: Props) {
   const id = `editor-${fieldName}`;
+  const enumOptions = fieldName === "dataset_type"
+      ? DATASET_TYPE_OPTIONS
+      : fieldName === "data_modality"
+          ? DATA_MODALITY_OPTIONS
+          : null;
+  const enumValue = enumOptions?.some((option) => option === inputValue) ? inputValue : "";
 
   return (
       <>
@@ -29,7 +35,20 @@ export function FieldEditor({
               : "Editar valor"}
         </label>
 
-        {fieldName === "language" ? (
+        {enumOptions ? (
+            <select
+                id={id}
+                className="field-editor"
+                value={enumValue}
+                onChange={(event) => onChange(event.target.value)}
+                disabled={disabled}
+            >
+              <option value="">Escolhe uma opção...</option>
+              {enumOptions.map((option) => (
+                  <option key={option} value={option}>{option}</option>
+              ))}
+            </select>
+        ) : fieldName === "language" ? (
             <select
                 id={id}
                 className="field-editor"
