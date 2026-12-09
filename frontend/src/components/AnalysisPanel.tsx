@@ -24,7 +24,7 @@ export function AnalysisPanel({
   return (
       <>
         <section className="panel">
-          <p className="eyebrow">REPOSITORY ANALYSIS</p>
+          <p className="eyebrow">ANÁLISE DO REPOSITÓRIO</p>
 
           <h2>Repositório analisado</h2>
 
@@ -68,9 +68,9 @@ export function AnalysisPanel({
 
           {analysis.dataset_candidates.length > 0 ? (
               <>
-                <h3>Selecionar dataset</h3>
+                <h3>Selecionar conjunto de dados</h3>
 
-                <label htmlFor="dataset-select">Dataset a inspecionar</label>
+                <label htmlFor="dataset-select">Conjunto de dados a inspecionar</label>
 
                 <select
                     id="dataset-select"

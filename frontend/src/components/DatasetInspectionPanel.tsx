@@ -4,7 +4,7 @@ import type { DatasetInspection, DatasetQuality } from "../types";
 export function DatasetInspectionPanel({ dataset, quality }: { dataset: DatasetInspection; quality?: DatasetQuality }) {
   return (
       <section className="panel">
-        <p className="eyebrow">DATASET INSPECTION</p>
+        <p className="eyebrow">INSPEÇÃO DO CONJUNTO DE DADOS</p>
 
         <h2>Inspeção do dataset</h2>
 

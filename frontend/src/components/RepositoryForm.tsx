@@ -27,6 +27,11 @@ export function RepositoryForm({
             <h2>Analisar um repositório</h2>
           </div>
         </div>
+        <aside className="hint supported-formats" aria-label="Formatos de ficheiro suportados">
+          <strong>Ficheiros que podes selecionar</strong>
+          <p>CSV, TSV, JSON, JSONL, NDJSON, TXT, XLSX e XLS.</p>
+          <p>Ficheiros noutros formatos podem ser detetados, mas não ficam disponíveis para seleção.</p>
+        </aside>
         <form onSubmit={onSubmit}>
           <label htmlFor="repo-url">URL do repositório GitHub</label>
 
@@ -39,12 +44,12 @@ export function RepositoryForm({
               required
           />
 
-          <label htmlFor="repo-ref">Branch, tag ou commit (opcional)</label>
+          <label htmlFor="repo-ref">Ramo, etiqueta ou confirmação (opcional)</label>
 
           <input
               id="repo-ref"
               type="text"
-              placeholder="Branch predefinida"
+              placeholder="Ramo predefinido"
               value={gitRef}
               onChange={(event) => onRefChange(event.target.value)}
               maxLength={200}

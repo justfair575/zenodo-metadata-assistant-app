@@ -10,13 +10,13 @@ type WorkflowProps = {
 export function Hero() {
   return (
       <header className="hero">
-        <p className="eyebrow">CURADORIA DE DATASETS · CROISSANT</p>
+        <p className="eyebrow">CURADORIA DE CONJUNTOS DE DADOS · CROISSANT</p>
 
         <h1>Zenodo Metadata Assistant</h1>
 
         <p className="subtitle">
           Transforma repositórios GitHub em metadados estruturados para
-          datasets de Machine Learning.
+          conjuntos de dados de aprendizagem automática.
         </p>
       </header>
   );
@@ -33,12 +33,12 @@ export function WorkflowNav({ analyzed, extracted, generated }: WorkflowProps) {
         <span className={`workflow-connector${analyzed ? " is-complete" : ""}`} aria-hidden="true" />
         <div className={`workflow-step${analyzed ? " is-current" : ""}${extracted ? " is-complete" : ""}`}>
           <span className="workflow-number">02</span>
-          <span><strong>Dataset e revisão</strong><small>Escolhe e confirma</small></span>
+        <span><strong>Conjunto de dados e revisão</strong><small>Escolhe e confirma</small></span>
         </div>
         <span className={`workflow-connector${generated ? " is-complete" : ""}`} aria-hidden="true" />
         <div className={`workflow-step${generated ? " is-current" : ""}`}>
           <span className="workflow-number">03</span>
-          <span><strong>Exportação</strong><small>Gera o Croissant</small></span>
+        <span><strong>Exportação</strong><small>Cria o Croissant</small></span>
         </div>
       </nav>
   );
