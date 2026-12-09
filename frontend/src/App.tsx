@@ -291,7 +291,7 @@ function App() {
   // O Croissant Baker só suporta ficheiros tabulares.
   const croissantFormatSupported =
       extraction !== null &&
-      [".csv", ".tsv"].includes(extraction.selected_dataset.format.toLowerCase());
+      [".csv", ".tsv", ".xlsx", ".xls"].includes(extraction.selected_dataset.format.toLowerCase());
 
   const canGenerateCroissant =
       extraction !== null &&
@@ -473,7 +473,7 @@ function App() {
 
         {extraction && (
             <>
-              <DatasetInspectionPanel dataset={extraction.selected_dataset} />
+              <DatasetInspectionPanel dataset={extraction.selected_dataset} quality={extraction.quality} />
 
               <section className="panel">
                 <p className="eyebrow">HUMAN REVIEW</p>

@@ -699,6 +699,26 @@ def apply_deterministic_metadata(
         if license_found:
             break
 
+    # An explicit license sheet in an Excel workbook is stronger evidence
+    # than a generic repository-level license or an LLM guess.
+    if dataset.get("license_candidate"):
+        candidate = dataset["license_candidate"]
+        if not validate_license(candidate):
+            evidence_location = dataset.get("license_evidence") or dataset_path or "ficheiro do dataset"
+            evidence_detail = dataset.get("license_evidence_text") or (
+                f'Licença identificada na folha "{evidence_location}" do ficheiro Excel.'
+                if dataset.get("license_evidence")
+                else f'Licença reconhecida no conteúdo de {evidence_location}.'
+            )
+            set_deterministic_suggestion(
+                metadata.license,
+                candidate,
+                f'{dataset_path} — {evidence_location}',
+                evidence_detail,
+                0.98,
+                force=True,
+            )
+
     if dataset_path:
         set_deterministic_suggestion(
             metadata.title,
@@ -709,9 +729,9 @@ def apply_deterministic_metadata(
         )
 
         file_format = str(dataset.get("format") or Path(dataset_path).suffix).lower()
-        if file_format in {".csv", ".tsv", ".json", ".jsonl", "csv", "tsv", "json", "jsonl"}:
+        if file_format in {".csv", ".tsv", ".json", ".jsonl", ".xlsx", ".xls", "csv", "tsv", "json", "jsonl", "xlsx", "xls"}:
             set_deterministic_suggestion(
-                metadata.dataset_type, "Tabular dataset", "selected_dataset_inspection",
+                metadata.dataset_type, "Tabular", "selected_dataset_inspection",
                 "O ficheiro selecionado é CSV/TSV e a inspeção identificou linhas e colunas.", 0.98,
             )
             set_deterministic_suggestion(
@@ -720,11 +740,11 @@ def apply_deterministic_metadata(
             )
         elif file_format in {".txt", "txt"}:
             set_deterministic_suggestion(
-                metadata.dataset_type, "Text dataset", "selected_dataset_inspection",
+                metadata.dataset_type, "Textual", "selected_dataset_inspection",
                 "O ficheiro selecionado contém registos de texto simples.", 0.92,
             )
             set_deterministic_suggestion(
-                metadata.data_modality, "Text", "selected_dataset_inspection",
+                metadata.data_modality, "Textual", "selected_dataset_inspection",
                 "A inspeção identificou linhas de texto simples.", 0.92,
             )
 

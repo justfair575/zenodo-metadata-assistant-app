@@ -26,6 +26,7 @@ import httpx
 
 from fastapi import HTTPException
 from pydantic import BaseModel, Field, field_validator
+from app.metadata_validation import KNOWN_SPDX_LICENSES
 
 
 GITHUB_API = "https://api.github.com"
@@ -290,7 +291,7 @@ MISSING_VALUES = {
 }
 
 INSPECTABLE_DATA_EXTENSIONS = {
-    ".csv", ".tsv", ".json", ".jsonl", ".ndjson", ".txt",
+    ".csv", ".tsv", ".json", ".jsonl", ".ndjson", ".txt", ".xlsx", ".xls",
 }
 
 
@@ -1254,6 +1255,177 @@ def _inspect_text_content(text_content: str, extension: str) -> dict:
     return _inspect_delimited_text(text_content, extension)
 
 
+def _inspect_excel_content(raw: bytes, extension: str) -> dict:
+    """Inspect the first worksheet while preserving duplicate header names."""
+    try:
+        license_candidate = None
+        license_evidence = None
+        if extension == ".xlsx":
+            from openpyxl import load_workbook
+            workbook = load_workbook(io.BytesIO(raw), read_only=True, data_only=True)
+            sheet = next((item for item in workbook.worksheets if item.title.strip().casefold() == "data"), workbook.active)
+            license_sheet = next((item for item in workbook.worksheets if "license" in item.title.casefold() or "licence" in item.title.casefold()), None)
+            if license_sheet:
+                license_text = " ".join(str(value) for row in license_sheet.iter_rows(values_only=True) for value in row if value is not None)
+                license_candidate = _license_from_text(license_text)
+                license_evidence = license_sheet.title
+            rows = sheet.iter_rows(values_only=True)
+        else:
+            import xlrd
+            workbook = xlrd.open_workbook(file_contents=raw, on_demand=True)
+            sheet = next((workbook.sheet_by_name(name) for name in workbook.sheet_names()
+                          if name.strip().casefold() == "data"), workbook.sheet_by_index(0))
+            license_sheet = next((workbook.sheet_by_name(name) for name in workbook.sheet_names()
+                                  if "license" in name.casefold() or "licence" in name.casefold()), None)
+            if license_sheet:
+                license_text = " ".join(str(value) for row in range(license_sheet.nrows) for value in license_sheet.row_values(row) if value is not None)
+                license_candidate = _license_from_text(license_text)
+                license_evidence = license_sheet.name
+            rows = iter(sheet.row_values(i) for i in range(sheet.nrows))
+        iterator = iter(rows)
+        headers = next(iterator, None)
+        if not headers or not any(value is not None and str(value).strip() for value in headers):
+            raise HTTPException(422, "A primeira folha do Excel não tem cabeçalhos.")
+        columns = [str(value).strip() if value is not None else "" for value in headers]
+        # Ignore formatted but empty trailing cells; they are not dataset columns.
+        column_values = {name: [] for name in columns}
+        missing_counts = {name: 0 for name in columns}
+        samples = []
+        count = 0
+        for row in iterator:
+            if not any(value is not None and str(value).strip() for value in row):
+                continue
+            count += 1
+            record = {}
+            for index, name in enumerate(columns):
+                value = row[index] if index < len(row) else None
+                value = "" if value is None else str(value).strip()
+                record[name] = value
+                if is_missing(value):
+                    missing_counts[name] += 1
+                elif len(column_values[name]) < MAX_TYPE_INFERENCE_ROWS:
+                    column_values[name].append(value)
+            if len(samples) < MAX_SAMPLE_ROWS:
+                samples.append(record)
+        return {"delimiter": "", "number_of_records": count, "number_of_columns": len(columns),
+                "columns": [{"name": name, "inferred_type": infer_column_type(column_values[name]),
+                             "missing_values": missing_counts[name]} for name in columns],
+                "sample_rows": samples, "sheet_name": sheet.title if extension == ".xlsx" else sheet.name,
+                "license_candidate": license_candidate, "license_evidence": license_evidence}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(422, "Não foi possível ler o ficheiro Excel. Verifica se não está corrompido e se a extensão está correta.") from exc
+
+
+def _license_from_text(text: str) -> str | None:
+    """Return a recognized Creative Commons identifier from license-sheet text."""
+    normalized = text.replace("\u00a0", " ")
+    for identifier in KNOWN_SPDX_LICENSES:
+        if re.search(rf"(?<![A-Za-z0-9.-]){re.escape(identifier)}(?![A-Za-z0-9.-])", normalized, re.IGNORECASE):
+            return identifier
+    patterns = [
+        (r"CC\s*[- ]?BY\s*[- ]?NC\s*[- ]?SA\s*4(?:\.0)?", "CC-BY-NC-SA-4.0"),
+        (r"CC\s*[- ]?BY\s*[- ]?NC\s*4(?:\.0)?", "CC-BY-NC-4.0"),
+        (r"CC\s*[- ]?BY\s*[- ]?SA\s*4(?:\.0)?", "CC-BY-SA-4.0"),
+        (r"CC\s*[- ]?BY\s*4(?:\.0)?", "CC-BY-4.0"),
+        (r"CC0\s*1(?:\.0)?", "CC0-1.0"),
+        (r"Creative\s+Commons\s+Attribution[- ]NonCommercial[- ]ShareAlike\s+4(?:\.0)?", "CC-BY-NC-SA-4.0"),
+        (r"Creative\s+Commons\s+Attribution[- ]NonCommercial\s+4(?:\.0)?", "CC-BY-NC-4.0"),
+        (r"Creative\s+Commons\s+Attribution[- ]ShareAlike\s+4(?:\.0)?", "CC-BY-SA-4.0"),
+        (r"Creative\s+Commons\s+Attribution\s+4(?:\.0)?", "CC-BY-4.0"),
+        (r"Apache(?:\s+License)?(?:\s+Version)?\s*[- ]?2(?:\.0)?", "Apache-2.0"),
+        (r"MIT\s+License", "MIT"),
+        (r"GNU\s+General\s+Public\s+License\s+(?:version\s+)?3(?:\.0)?", "GPL-3.0-only"),
+        (r"GNU\s+General\s+Public\s+License\s+(?:version\s+)?2(?:\.0)?", "GPL-2.0-only"),
+        (r"GPL\s*v?3(?:\.0)?", "GPL-3.0-only"),
+        (r"GPL\s*v?2(?:\.0)?", "GPL-2.0-only"),
+        (r"Mozilla\s+Public\s+License\s+2(?:\.0)?", "MPL-2.0"),
+        (r"BSD\s+3[- ]Clause", "BSD-3-Clause"),
+        (r"BSD\s+2[- ]Clause", "BSD-2-Clause"),
+    ]
+    for pattern, identifier in patterns:
+        if re.search(pattern, normalized, re.IGNORECASE):
+            return identifier
+    match = re.search(r"https?://creativecommons\.org/licenses/[a-z-]+/\d+(?:\.\d+)?/?", normalized, re.IGNORECASE)
+    if match:
+        return match.group(0).rstrip("/") + "/"
+    match = re.search(r"https?://(?:opensource\.org|www\.opensource\.org|spdx\.org|www\.gnu\.org|apache\.org|www\.apache\.org|www\.creativecommons\.org)/[^\s<>\"']+", normalized, re.IGNORECASE)
+    return match.group(0).rstrip(".,);]") if match else None
+
+
+def _detect_dataset_license(text: str, extension: str) -> tuple[str, str] | None:
+    """Find an explicit license value and keep its location/snippet as evidence."""
+    if extension in {".json", ".jsonl", ".ndjson"}:
+        try:
+            parsed = json.loads(text) if extension == ".json" else [json.loads(line) for line in text.splitlines() if line.strip()]
+        except (json.JSONDecodeError, TypeError):
+            parsed = None
+
+        def find_license(value, path="$"):
+            if isinstance(value, dict):
+                for key, child in value.items():
+                    if re.search(r"licen[cs]e|rights", str(key), re.IGNORECASE):
+                        candidate = _license_from_text(str(child)) if not isinstance(child, (dict, list)) else None
+                        if candidate:
+                            return candidate, f'{path}.{key}: {str(child)[:300]}'
+                    found = find_license(child, f"{path}.{key}")
+                    if found:
+                        return found
+            elif isinstance(value, list):
+                for index, child in enumerate(value):
+                    found = find_license(child, f"{path}[{index}]")
+                    if found:
+                        return found
+            return None
+
+        found = find_license(parsed) if parsed is not None else None
+        if found:
+            return found
+
+    if extension in {".csv", ".tsv"}:
+        delimiter = "\t" if extension == ".tsv" else ","
+        try:
+            reader = csv.DictReader(io.StringIO(text), delimiter=delimiter)
+            for row_number, row in enumerate(reader, start=2):
+                for key, value in row.items():
+                    if value and re.search(r"licen[cs]e|rights", str(key), re.IGNORECASE):
+                        candidate = _license_from_text(str(value))
+                        if candidate:
+                            return candidate, f'linha {row_number}, coluna "{key}": {str(value)[:300]}'
+        except csv.Error:
+            pass
+
+    for line_number, line in enumerate(text.splitlines(), start=1):
+        if re.search(r"licen[cs]e|rights|CC\s*[- ]?BY|Apache\s+License|MIT\s+License|GNU\s+General\s+Public", line, re.IGNORECASE):
+            candidate = _license_from_text(line)
+            if candidate:
+                return candidate, f'linha {line_number}: {line.strip()[:300]}'
+    return None
+
+
+def excel_to_csv_bytes(raw: bytes, extension: str, sheet_name: str | None = None) -> bytes:
+    """Create a temporary tabular view for Croissant Baker from the inspected sheet."""
+    output = io.StringIO(newline="")
+    writer = csv.writer(output)
+    try:
+        if extension == ".xlsx":
+            from openpyxl import load_workbook
+            workbook = load_workbook(io.BytesIO(raw), read_only=True, data_only=True)
+            sheet = workbook[sheet_name] if sheet_name and sheet_name in workbook.sheetnames else workbook.active
+            rows = sheet.iter_rows(values_only=True)
+        else:
+            import xlrd
+            workbook = xlrd.open_workbook(file_contents=raw, on_demand=True)
+            sheet = workbook.sheet_by_name(sheet_name) if sheet_name and sheet_name in workbook.sheet_names() else workbook.sheet_by_index(0)
+            rows = (sheet.row_values(index) for index in range(sheet.nrows))
+        for row in rows:
+            writer.writerow(["" if value is None else value for value in row])
+    except Exception as exc:
+        raise HTTPException(422, "Não foi possível converter a folha Excel para preparar os metadados Croissant.") from exc
+    return output.getvalue().encode("utf-8")
+
+
 def get_dataset_candidate(
         repository_data: dict,
         request: InspectDatasetRequest,
@@ -1332,15 +1504,17 @@ async def inspect_dataset_in_repository(
             "O ficheiro ultrapassa o limite de 25 MB para inspeção.",
         )
 
-    text_content, encoding = _decode_dataset_text(raw)
-
-    # A análise de ficheiros até 25 MB é trabalho de CPU: corre numa thread
-    # para não bloquear o event loop do FastAPI durante o processamento.
-    details = await asyncio.to_thread(
-        _inspect_text_content,
-        text_content,
-        extension,
-    )
+    # Excel is binary; text formats use the normal decoder and parser.
+    if extension in {".xlsx", ".xls"}:
+        encoding = "binary"
+        details = await asyncio.to_thread(_inspect_excel_content, raw, extension)
+    else:
+        text_content, encoding = _decode_dataset_text(raw)
+        details = await asyncio.to_thread(_inspect_text_content, text_content, extension)
+        if extension in {".csv", ".tsv", ".json", ".jsonl", ".ndjson"}:
+            license_match = await asyncio.to_thread(_detect_dataset_license, text_content, extension)
+            if license_match:
+                details["license_candidate"], details["license_evidence_text"] = license_match
 
     return {
         "repository": repository_data["repository"],

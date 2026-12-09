@@ -6,6 +6,8 @@ validado com mlcroissant antes de ser devolvido.
 """
 
 import json
+import hashlib
+import re
 from pathlib import Path
 from typing import Any
 
@@ -269,6 +271,7 @@ def build_croissant(
         repository_url: str,
         metadata: ExtractedMetadata,
         inspection: dict,
+        source_file_bytes: bytes | None = None,
 ) -> dict:
     """
     Gera Croissant com Croissant Baker e valida o documento final.
@@ -325,10 +328,10 @@ def build_croissant(
 
     dataset_format = dataset_info.get("format")
 
-    if dataset_format not in {".csv", ".tsv"}:
+    if dataset_format not in {".csv", ".tsv", ".xlsx", ".xls"}:
         raise HTTPException(
             status_code=422,
-            detail="Nesta versão só são suportados CSV e TSV.",
+            detail="São suportados CSV, TSV, XLSX e XLS.",
         )
 
     if dataset_info.get("path") is None:
@@ -455,6 +458,32 @@ def build_croissant(
 
     for distribution in distributions:
         distribution["contentUrl"] = source_content_url
+        if dataset_format in {".xlsx", ".xls"}:
+            # Baker inspects a temporary CSV view; the published resource remains Excel.
+            distribution["encodingFormat"] = (
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                if dataset_format == ".xlsx" else "application/vnd.ms-excel"
+            )
+            distribution["name"] = Path(dataset_info["path"]).name
+            if source_file_bytes is not None:
+                distribution["contentSize"] = str(len(source_file_bytes))
+                distribution["sha256"] = hashlib.sha256(source_file_bytes).hexdigest()
+
+    # Keep Baker's CSV-derived schema descriptions aligned with the actual
+    # Excel resource and the inspected row count.
+    for record_set in croissant.get("recordSet", []):
+        description = record_set.get("description")
+        if isinstance(description, str):
+            record_set["description"] = description.replace(
+                relative_path.name,
+                Path(dataset_info["path"]).name,
+            )
+            if dataset_info.get("number_of_records") is not None:
+                record_set["description"] = re.sub(
+                    r"\(\d+ rows\)",
+                    f"({dataset_info['number_of_records']} rows)",
+                    record_set["description"],
+                )
 
     # 10. Garantir os valores confirmados pelo utilizador no documento final.
 

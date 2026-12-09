@@ -107,6 +107,7 @@ export type DatasetInspection = {
   format: string;
   encoding: string;
   delimiter: string;
+  sheet_name?: string;
   number_of_records: number;
   number_of_columns: number;
   columns: {
@@ -115,6 +116,13 @@ export type DatasetInspection = {
     missing_values: number;
   }[];
   sample_rows: Record<string, string>[];
+  quality?: DatasetQuality;
+};
+
+export type DatasetQuality = {
+  valid: boolean;
+  errors: string[];
+  warnings: string[];
 };
 
 export type ExtractionResult = {
@@ -124,6 +132,7 @@ export type ExtractionResult = {
   metadata: Metadata;
   dataset_candidates: DatasetCandidate[];
   warnings: string[];
+  quality?: DatasetQuality;
 };
 
 export type ConfirmationResult = {

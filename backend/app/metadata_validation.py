@@ -46,17 +46,11 @@ ALLOWED_LICENSE_HOSTS = {
 }
 
 DATASET_TYPES = {
-    "tabular dataset",
-    "image dataset",
-    "audio dataset",
-    "text dataset",
-    "video dataset",
-    "time series dataset",
-    "geospatial dataset",
-    "multimodal dataset",
-    "graph dataset",
-    "document dataset",
-    "other",
+    "tabular", "textual", "semi-structured", "time series", "log-based", "hierarchical", "graph-based",
+    # Keep common LLM values valid when the user accepts its suggestion.
+    "tabular dataset", "image dataset", "audio dataset", "text dataset", "video dataset",
+    "time series dataset", "geospatial dataset", "multimodal dataset", "graph dataset",
+    "document dataset", "other",
 }
 
 MACHINE_LEARNING_TASKS = {
@@ -75,16 +69,9 @@ MACHINE_LEARNING_TASKS = {
 
 
 DATA_MODALITIES = {
-    "tabular",
-    "image",
-    "audio",
-    "text",
-    "video",
-    "time series",
-    "geospatial",
-    "multimodal",
-    "graph",
-    "document",
+    "tabular", "textual", "semiestruturada", "imagem", "áudio", "vídeo",
+    "séries temporais", "geoespacial", "multimodal",
+    "image", "audio", "text", "video", "time series", "geospatial", "graph", "document",
 }
 
 KNOWN_LANGUAGES = {

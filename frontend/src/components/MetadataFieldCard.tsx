@@ -95,7 +95,7 @@ export function MetadataFieldCard({
         )}
 
         {field.evidence && (
-            <details className="evidence-details">
+            <details className="evidence-details" open={fieldName === "license"}>
               <summary>Consultar evidência</summary>
               <p>{field.evidence}</p>
             </details>

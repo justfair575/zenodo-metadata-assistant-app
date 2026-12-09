@@ -35,6 +35,7 @@ from app.github_service import (  # noqa: E402  (importação depois do load_dot
     InspectDatasetRequest,
     analyze_github_repository,
     download_dataset_bytes,
+    excel_to_csv_bytes,
     get_dataset_candidate,
     get_repository_parts,
     inspect_dataset_in_repository,
@@ -42,6 +43,7 @@ from app.github_service import (  # noqa: E402  (importação depois do load_dot
 )
 
 from app.metadata_extractor import extract_repository_metadata  # noqa: E402
+from app.dataset_quality import assess_dataset_quality  # noqa: E402
 
 from app.ollama_service import OLLAMA_MODEL, OLLAMA_URL  # noqa: E402
 
@@ -220,7 +222,9 @@ async def inspect_dataset(request: InspectDatasetRequest):
         read_metadata_files=False,
     )
 
-    return await inspect_dataset_in_repository(repository_data, request)
+    inspection = await inspect_dataset_in_repository(repository_data, request)
+    inspection["quality"] = assess_dataset_quality(inspection["dataset"])
+    return inspection
 
 
 # ============================================================
@@ -234,6 +238,9 @@ async def extract_dataset_metadata(request: InspectDatasetRequest):
 
     # 2. Inspecionar o dataset selecionado.
     inspection = await inspect_dataset_in_repository(repository_data, request)
+    quality = assess_dataset_quality(inspection["dataset"])
+    if not quality["valid"]:
+        raise HTTPException(status_code=422, detail={"message": "Dataset com problemas estruturais.", "quality": quality})
 
     # 3. Pedir sugestões de metadados ao Ollama.
     metadata = await extract_repository_metadata(
@@ -246,6 +253,7 @@ async def extract_dataset_metadata(request: InspectDatasetRequest):
         "repository": repository_data["repository"],
         "inventory": repository_data["inventory"],
         "selected_dataset": inspection["dataset"],
+        "quality": quality,
         "metadata": metadata.model_dump(),
         "dataset_candidates": repository_data["dataset_candidates"],
         "warnings": repository_data["warnings"],
@@ -345,6 +353,9 @@ async def generate_croissant_endpoint(request: CroissantGenerateRequest):
         request,
         raw=raw,
     )
+    quality = assess_dataset_quality(inspection["dataset"])
+    if not quality["valid"]:
+        raise HTTPException(status_code=422, detail={"message": "Dataset com problemas estruturais.", "quality": quality})
 
     # 5. URL do ficheiro na versão exata do repositório analisado.
     source_content_url = raw_github_url(
@@ -360,12 +371,21 @@ async def generate_croissant_endpoint(request: CroissantGenerateRequest):
     ) as temp_dir:
         dataset_directory = Path(temp_dir).resolve()
 
-        local_dataset = resolve_dataset_path(
-            dataset_directory,
-            request.dataset_path,
-        )
-        local_dataset.parent.mkdir(parents=True, exist_ok=True)
-        local_dataset.write_bytes(raw)
+        source_extension = Path(request.dataset_path).suffix.lower()
+        baker_dataset_path = Path(request.dataset_path).as_posix()
+        if source_extension in {".xlsx", ".xls"}:
+            baker_dataset_path = "__croissant__/data.csv"
+            local_dataset = resolve_dataset_path(dataset_directory, baker_dataset_path)
+            local_dataset.parent.mkdir(parents=True, exist_ok=True)
+            local_dataset.write_bytes(excel_to_csv_bytes(
+                raw,
+                source_extension,
+                inspection["dataset"].get("sheet_name"),
+            ))
+        else:
+            local_dataset = resolve_dataset_path(dataset_directory, request.dataset_path)
+            local_dataset.parent.mkdir(parents=True, exist_ok=True)
+            local_dataset.write_bytes(raw)
 
         # 7. Gerar e validar o Croissant. O Baker e o mlcroissant são
         #    síncronos e pesados: correm numa thread para não bloquear a API.
@@ -373,12 +393,13 @@ async def generate_croissant_endpoint(request: CroissantGenerateRequest):
         croissant = await asyncio.to_thread(
             build_croissant,
             dataset_directory=dataset_directory,
-            dataset_relative_path=Path(request.dataset_path).as_posix(),
+            dataset_relative_path=baker_dataset_path,
             output_path=dataset_directory / "croissant.json",
             source_content_url=source_content_url,
             repository_url=repository_data["repository"]["url"],
             metadata=request.metadata,
             inspection=inspection,
+            source_file_bytes=raw if source_extension in {".xlsx", ".xls"} else None,
         )
 
     return {
