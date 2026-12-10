@@ -20,7 +20,7 @@ export function CroissantResultPanel({
 }: Props) {
   return (
       <section className="panel">
-        <p className="eyebrow">CROISSANT GENERATED</p>
+        <p className="eyebrow">CROISSANT GERADO</p>
 
         <h2>Croissant gerado com sucesso</h2>
 
@@ -36,7 +36,7 @@ export function CroissantResultPanel({
           <span>Repositório</span>
           <strong>{croissant.repository}</strong>
 
-          <span>Dataset</span>
+          <span>Conjunto de dados</span>
           <strong>{croissant.selected_dataset}</strong>
 
           <span>Validação</span>

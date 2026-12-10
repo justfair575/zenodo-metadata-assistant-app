@@ -1,7 +1,7 @@
 import { useState } from "react";
 
-import { errorMessage, getJson } from "../api";
-import type { CreatorIdentity, OrcidValidation, RorValidation } from "../types";
+import { API_URL, errorMessage, getJson } from "../api";
+import type { CreatorIdentity, RorValidation } from "../types";
 
 /**
  * Estado e ações da lista de criadores (investigadores via ORCID e
@@ -43,28 +43,41 @@ export function useCreators() {
     setMessage("");
 
     try {
-      const researcher = await getJson<OrcidValidation>(
-          `/api/v1/orcid/validate/${encodeURIComponent(identifier)}`,
-          "Não foi possível validar o ORCID iD.",
-      );
+      const popup = window.open(`${API_URL}/api/v1/orcid/authorize`, "orcid-authentication", "popup,width=600,height=720");
+      if (!popup) throw new Error("Permite janelas pop-up para autenticar com a ORCID.");
 
-      if (!researcher.valid || !researcher.exists || !researcher.name) {
-        throw new Error("O ORCID iD não corresponde a um investigador com nome público.");
-      }
-
-      setCreators((previous) => {
-        if (previous.some((item) => item.creator_type === "person")) return previous;
-        return [
-          ...previous,
-          {
-            creator_type: "person",
-            name: researcher.name,
-            orcid_id: researcher.orcid_id,
-          },
-        ];
+      const creator = await new Promise<CreatorIdentity>((resolve, reject) => {
+        let settled = false;
+        let closeCheck = 0;
+        const finish = (error?: Error, result?: CreatorIdentity) => {
+          if (settled) return;
+          settled = true;
+          window.removeEventListener("message", onMessage);
+          window.clearInterval(closeCheck);
+          if (error) reject(error);
+          else if (result) resolve(result);
+        };
+        const onMessage = (event: MessageEvent) => {
+          const data = event.data;
+          if (event.origin !== window.location.origin || data?.source !== "zenodo-metadata-orcid") return;
+          if (data.status === "error") finish(new Error(data.message || "Autenticação ORCID cancelada."));
+          else if (data.creator) finish(undefined, data.creator as CreatorIdentity);
+          else finish(new Error("A ORCID não devolveu a identidade autenticada."));
+        };
+        window.addEventListener("message", onMessage);
+        closeCheck = window.setInterval(() => {
+          if (popup.closed) finish(new Error("A janela de autenticação ORCID foi fechada."));
+        }, 500);
       });
+      const normalize = (value: string) => value.trim().replace(/^https?:\/\/(www\.)?orcid\.org\//i, "").replace(/\s/g, "");
+      if (normalize(creator.orcid_id || "").toUpperCase() !== normalize(identifier).toUpperCase()) {
+        throw new Error("O ORCID autenticado não corresponde ao ID introduzido.");
+      }
+      if (!creator.name || !creator.orcid_id) throw new Error("A ORCID não devolveu uma identidade válida.");
+
+      setCreators((previous) => previous.some((item) => item.creator_type === "person") ? previous : [...previous, creator]);
       setOrcidInput("");
-      setMessage(`Investigador obtido do registo ORCID: ${researcher.name}.`);
+      setMessage(`ORCID autenticado e confirmado: ${creator.name}.`);
     } catch (err) {
       setError(errorMessage(err, "Erro ao validar o investigador."));
     } finally {

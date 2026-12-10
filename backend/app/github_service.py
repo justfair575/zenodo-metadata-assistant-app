@@ -655,7 +655,7 @@ def _select_dataset_candidates(
         warnings.append(
             f"{unsupported_count} ficheiro(s) de dados foram encontrados, "
             "mas não aparecem para seleção porque o conteúdo não é inspecionado "
-            "nesta versão (por exemplo, Parquet, Excel ou formatos multimédia)."
+            "nesta versão."
         )
 
     candidates = [

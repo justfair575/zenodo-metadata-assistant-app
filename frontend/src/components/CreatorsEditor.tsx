@@ -44,12 +44,12 @@ export function CreatorsEditor({ controller, loading, fieldBusy }: Props) {
               onClick={() => void addResearcherByOrcid()}
               disabled={loading || orcidBusy || !orcidInput.trim() || hasPerson}
           >
-            {orcidBusy ? "A validar..." : "Validar e adicionar"}
+            {orcidBusy ? "À espera da autenticação..." : "Autenticar e confirmar"}
           </button>
         </div>
         <p className="editor-help">
-          O nome é obtido automaticamente do registo público ORCID. Esta consulta
-          não confirma que és titular desse ORCID iD.
+          Será aberta uma janela ORCID para autenticação. O investigador só é
+          confirmado se a conta autenticada corresponder ao ORCID iD introduzido.
         </p>
 
         <label htmlFor="creator-ror">Adicionar organização através de ROR ID</label>

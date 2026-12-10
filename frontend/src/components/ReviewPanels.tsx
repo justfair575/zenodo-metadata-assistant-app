@@ -16,7 +16,7 @@ export function ConfirmationStatusPanel({
 }: ConfirmationStatusProps) {
   return (
       <section className="panel missing-panel">
-        <p className="eyebrow">CONFIRMATION STATUS</p>
+        <p className="eyebrow">ESTADO DA CONFIRMAÇÃO</p>
 
         <h2>Estado da confirmação</h2>
 
@@ -75,7 +75,7 @@ export function CroissantGenerationPanel({
 }: GenerationProps) {
   return (
       <section className="panel">
-        <p className="eyebrow">CROISSANT GENERATION</p>
+        <p className="eyebrow">GERAÇÃO DO CROISSANT</p>
 
         <h2>Gerar metadados Croissant</h2>
 
